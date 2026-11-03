@@ -7,7 +7,7 @@
 #include "util.h"
 #include "Common.h"
 
-/* A4 alpha-mask blit test â€” 1:1 port of VSI_CTS samples/imgA4/imgA4.c.
+/* A4 alpha-mask blit test â€?1:1 port of VSI_CTS samples/imgA4/imgA4.c.
  *
  * 256x256 A4 image, 16-row block gradient (each block memset with one
  * byte value 0x00..0xFF), MULTIPLY image mode, BI_LINEAR filter,
@@ -81,7 +81,7 @@ static vg_lite_error_t render(void)
     buffer.width  = ALIGMENT(fb_width, 64);
     buffer.height = fb_height;
     buffer.format = VG_LITE_RGBA8888;
-    buffer.tiled = VGLITE_TARGET_TILING;
+    buffer.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&buffer));
 
     /* Build a 33 degree matrix from the center of the buffer. */
@@ -137,7 +137,7 @@ int main(int argc, const char *argv[])
     }
 
     /* MSAA configs anti-alias the rotated quad's diagonal edge (4x coverage
-     * steps), which the CPU reference model does not simulate â€” tolerate up
+     * steps), which the CPU reference model does not simulate â€?tolerate up
      * to 1% mismatch pixels (observed: 0.24%, all on the -33 deg edge;
      * no-MSAA configs pass 100%). */
     {

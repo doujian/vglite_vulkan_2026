@@ -45,7 +45,7 @@ int main(int argc, const char *argv[])
     dstbuf.width = fb_width;
     dstbuf.height = fb_height;
     dstbuf.format = VG_LITE_RGBA8888;
-    dstbuf.tiled = VGLITE_TARGET_TILING;
+    dstbuf.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&dstbuf));
 
     CHECK_ERROR(vg_lite_blit(&dstbuf, &srcbuf, &matrix, VG_LITE_BLEND_NONE, 0, filter));

@@ -41,7 +41,7 @@ int main() {
     CHECK_ERROR(vg_lite_init(TW, TH));
     memset(&target, 0, sizeof(target));
     target.width = TW; target.height = TH; target.format = VG_LITE_BGRA8888;
-    target.tiled = VGLITE_TARGET_TILING;
+    target.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target));
 
     /* Premultiplied alpha sources (engine uses premultiplied blend).
@@ -73,7 +73,7 @@ int main() {
      * Hardware blend reads dst, so seed_msaa MUST bring forward the
      * previous blit's accumulated result into the MSAA surface.
      *
-     * Expected (premultiplied SRC_OVER, alpha=128/255â‰ˆ0.502):
+     * Expected (premultiplied SRC_OVER, alpha=128/255â‰?.502):
      *   After red:   R=128
      *   After green: R=63, G=128
      *   After blue:  R=31, G=63, B=128

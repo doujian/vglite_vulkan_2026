@@ -684,7 +684,7 @@ static vg_lite_error_t render()
     buffer.format = VG_LITE_RGBA8888; 
     buffer.width = ALIGMENT(fb_width,64);
     buffer.height = fb_height;
-    buffer.tiled = VGLITE_TARGET_TILING;
+    buffer.tiled = vg_lite_get_target_tiling();
 
     //Setup A8 surface - build in temp, upload via vg_lite_buffer_write
     {

@@ -1,9 +1,9 @@
 /*
- * test_blit_multi â€” verify 3 draws to the same target at different positions.
+ * test_blit_multi â€?verify 3 draws to the same target at different positions.
  *
  * Tests that deferred resolve+copy correctly preserves accumulated draw
  * content when multiple draws target the same buffer with a single finish.
- * This exercises the core optimization: N draws â†’ 1 resolve at finish time.
+ * This exercises the core optimization: N draws â†?1 resolve at finish time.
  *
  * Scenario:
  *   1. clear target to gray
@@ -49,7 +49,7 @@ int main(int argc, const char *argv[])
     memset(&target, 0, sizeof(target));
 
     target.width = TW; target.height = TH; target.format = VG_LITE_BGRA8888;
-    target.tiled = VGLITE_TARGET_TILING;
+    target.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target));
 
     /* Clear to gray (AABBGGRR: A=FF, B=20, G=20, R=20) */
@@ -98,7 +98,7 @@ int main(int argc, const char *argv[])
         vg_lite_clear_path(&path);
     }
 
-    /* Single finish â€” deferred resolve should handle all 3 draws */
+    /* Single finish â€?deferred resolve should handle all 3 draws */
     CHECK_ERROR(vg_lite_finish());
 
     /* Save debug image */

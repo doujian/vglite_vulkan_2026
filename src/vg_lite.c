@@ -151,11 +151,27 @@ vg_lite_error_t vg_lite_init(vg_lite_uint32_t tess_width, vg_lite_uint32_t tess_
     vg_lite_error_t err = vg_lite_vulkan_init();
     if (err != VG_LITE_SUCCESS) return err;
     g_initialized = 1;
+    const char *env;
     /* Optional initial MSAA sample count override: VGLITE_MSAA_SAMPLES=2|4.
      * Can also be changed later at runtime via vg_lite_set_msaa_samples(). */
-    const char *env = getenv("VGLITE_MSAA_SAMPLES");
+    env = getenv("VGLITE_MSAA_SAMPLES");
     if (env && (strcmp(env, "2") == 0 || strcmp(env, "4") == 0))
         vg_lite_vulkan_set_msaa_samples(atoi(env));
+    /* Runtime feature switches (former compile-time axes) — initial value
+     * from environment so one build can sweep all 8 configurations; tests
+     * may flip them later via the public APIs:
+     *   VGLITE_TARGET_OPTIMAL = 0|1  target-buffer tiling (default 0 = LINEAR)
+     *   VGLITE_BLIT_MSAA      = 0|1  blit-path MSAA   (default 1 = MSRTSS)
+     *   VGLITE_BLIT_OBB       = 0|1  blit geometry    (default 1 = OBB quad) */
+    env = getenv("VGLITE_BLIT_MSAA");
+    if (env && (strcmp(env, "0") == 0 || strcmp(env, "1") == 0))
+        vg_lite_vulkan_set_blit_msaa(atoi(env));
+    env = getenv("VGLITE_BLIT_OBB");
+    if (env && (strcmp(env, "0") == 0 || strcmp(env, "1") == 0))
+        vg_lite_set_blit_obb_mode((vg_lite_uint32_t)atoi(env));
+    env = getenv("VGLITE_TARGET_OPTIMAL");
+    if (env && (strcmp(env, "0") == 0 || strcmp(env, "1") == 0))
+        vg_lite_set_target_tiling((vg_lite_uint32_t)atoi(env));
     return VG_LITE_SUCCESS;
 }
 
@@ -1847,11 +1863,10 @@ vg_lite_error_t vg_lite_blit(vg_lite_buffer_t *target,
     if (native_blend)
     */
     {
-#if VGLITE_BLIT_MSAA
-        pipeline = vg_lite_vulkan_get_pipeline_native_msaa(vkfmt, blend_group);
-#else
-        pipeline = vg_lite_vulkan_get_pipeline_no_msaa(vkfmt, blend_group);
-#endif
+        if (g_blit_msaa)
+            pipeline = vg_lite_vulkan_get_pipeline_native_msaa(vkfmt, blend_group);
+        else
+            pipeline = vg_lite_vulkan_get_pipeline_no_msaa(vkfmt, blend_group);
     }
     /* Shader blend pipeline (mode 0) disabled
     else
@@ -1861,11 +1876,10 @@ vg_lite_error_t vg_lite_blit(vg_lite_buffer_t *target,
     VkPipeline obb_pipeline = VK_NULL_HANDLE;
     /* native_blend is always true — use_obb_blit check simplified */
     if (g_vk_ctx.use_obb_blit) {
-#if VGLITE_BLIT_MSAA
-        obb_pipeline = vg_lite_vulkan_get_pipeline_obb_native_msaa(vkfmt, blend_group);
-#else
-        obb_pipeline = vg_lite_vulkan_get_pipeline_obb_no_msaa(vkfmt, blend_group);
-#endif
+        if (g_blit_msaa)
+            obb_pipeline = vg_lite_vulkan_get_pipeline_obb_native_msaa(vkfmt, blend_group);
+        else
+            obb_pipeline = vg_lite_vulkan_get_pipeline_obb_no_msaa(vkfmt, blend_group);
         if (!obb_pipeline) return VG_LITE_OUT_OF_MEMORY;
     }
     vg_lite_vulkan_begin_command();
@@ -1924,63 +1938,16 @@ vg_lite_error_t vg_lite_blit(vg_lite_buffer_t *target,
             0, NULL, 0, NULL, 1, &src_bar);
     }
 
-#if VGLITE_BLIT_MSAA
+    if (g_blit_msaa) {
     /* Captured BEFORE the pending-clear flush below: it binds a no-MSAA RP
      * on this target and overwrites current_fb_is_no_msaa. */
     int prev_was_no_msaa = g_vk_ctx.current_fb_is_no_msaa;
     buffer_internal_t *prev_internal = g_vk_ctx.current_fb_internal;
-#endif
 
-    /* Consume pending clear.
-     * Legacy MSAA path: llvmpipe has a bug with vkCmdClearAttachments on 4x
-     *   MSAA attachments (R/B swap on B5G6R5). Must flush to target via
-     *   no-MSAA RP, then use normal seed_msaa path.
-     * MSRTSS path: keep pending — fullscreen is consumed as the blit RP's
-     *   loadOp=CLEAR, partial as vkCmdClearAttachments inside the RP
-     *   (all attachments 1x, the 4x bug cannot trigger).
-     * no-MSAA path: merge clear into blit's RP — single RP open/close instead
-     *   of HEAD's two (one for clear, one for blit). */
-    {
-        buffer_internal_t *tgt_int = (buffer_internal_t *)target->handle;
-        if (tgt_int->has_pending_clear) {
-#if VGLITE_BLIT_MSAA
-            /* MSRTSS (only path): the pending clear is consumed below via
-             * loadOp=CLEAR (fullscreen) or vkCmdClearAttachments (partial)
-             * inside the blit RP. */
-#else
-            /* no-MSAA: merge clear into blit's RP. Use the stored pending
-             * rect (fullscreen flag ⇒ full extent; MSRTSS may have deferred
-             * a partial clear even in this build). */
-            VkClearValue cv;
-            vg_lite_color_to_vk_clear(target->format, tgt_int->pending_clear_color, &cv);
-            VkClearRect cr = {0};
-            if (tgt_int->pending_clear_is_fullscreen) {
-                cr.rect.extent.width = target->width;
-                cr.rect.extent.height = target->height;
-            } else {
-                cr.rect.offset.x = tgt_int->pending_clear_x;
-                cr.rect.offset.y = tgt_int->pending_clear_y;
-                cr.rect.extent.width = tgt_int->pending_clear_w;
-                cr.rect.extent.height = tgt_int->pending_clear_h;
-            }
-            cr.baseArrayLayer = 0;
-            cr.layerCount = 1;
-            tgt_int->has_pending_clear = 0;
-            g_pending_clear_buffer = NULL;
-            vg_lite_vulkan_set_render_target_no_msaa(target);
-            {
-                VkClearAttachment ca = {0};
-                ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                ca.colorAttachment = 0;
-                ca.clearValue = cv;
-                vkCmdClearAttachments(g_vk_ctx.cmd_buf, 1, &ca, 1, &cr);
-            }
-            goto blit_draw_setup;
-#endif
-        }
-    }
-
-#if VGLITE_BLIT_MSAA
+    /* Consume pending clear (MSRTSS path: keep pending — fullscreen is
+     * consumed as the blit RP's loadOp=CLEAR, partial as
+     * vkCmdClearAttachments inside the RP; all attachments are 1x, so the
+     * llvmpipe 4x B5G6R5 clear bug cannot trigger). */
     VkClearValue pending_cv;
     int clear_loadop = 0;
     buffer_internal_t *t_int = (buffer_internal_t *)target->handle;
@@ -2043,9 +2010,41 @@ vg_lite_error_t vg_lite_blit(vg_lite_buffer_t *target,
         t_int->has_pending_clear = 0;
         g_pending_clear_buffer = NULL;
     }
-#else
-    vg_lite_vulkan_set_render_target_no_msaa(target);
-#endif
+    } else {
+        /* no-MSAA path: merge any pending clear into the blit's RP — single
+         * RP open/close instead of two (one for clear, one for blit). Uses
+         * the stored pending rect (fullscreen flag ⇒ full extent; MSRTSS
+         * may have deferred a partial clear even in this mode). */
+        buffer_internal_t *tgt_int = (buffer_internal_t *)target->handle;
+        if (tgt_int->has_pending_clear) {
+            VkClearValue cv;
+            vg_lite_color_to_vk_clear(target->format, tgt_int->pending_clear_color, &cv);
+            VkClearRect cr = {0};
+            if (tgt_int->pending_clear_is_fullscreen) {
+                cr.rect.extent.width = target->width;
+                cr.rect.extent.height = target->height;
+            } else {
+                cr.rect.offset.x = tgt_int->pending_clear_x;
+                cr.rect.offset.y = tgt_int->pending_clear_y;
+                cr.rect.extent.width = tgt_int->pending_clear_w;
+                cr.rect.extent.height = tgt_int->pending_clear_h;
+            }
+            cr.baseArrayLayer = 0;
+            cr.layerCount = 1;
+            tgt_int->has_pending_clear = 0;
+            g_pending_clear_buffer = NULL;
+            vg_lite_vulkan_set_render_target_no_msaa(target);
+            {
+                VkClearAttachment ca = {0};
+                ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                ca.colorAttachment = 0;
+                ca.clearValue = cv;
+                vkCmdClearAttachments(g_vk_ctx.cmd_buf, 1, &ca, 1, &cr);
+            }
+            goto blit_draw_setup;
+        }
+        vg_lite_vulkan_set_render_target_no_msaa(target);
+    }
 
 blit_draw_setup:
 
@@ -2472,6 +2471,34 @@ vg_lite_error_t vg_lite_set_blit_obb_mode(vg_lite_uint32_t mode) {
 
 vg_lite_uint32_t vg_lite_get_blit_obb_mode(void) {
     return g_vk_ctx.use_obb_blit;
+}
+
+/* --- Runtime feature switches (former compile-time axes) --- */
+
+/* Default target-buffer tiling flag (former VGLITE_TARGET_OPTIMAL macro).
+ * Read by tests via vg_lite_get_target_tiling() when they allocate a buffer
+ * with "the tiling under test". Only affects future allocations that ask
+ * for the default tiling; buffers with an explicit .tiled value are not
+ * touched. Initial value from the VGLITE_TARGET_OPTIMAL=0|1 env var. */
+static int g_target_optimal = 0;
+
+vg_lite_error_t vg_lite_set_target_tiling(vg_lite_uint32_t optimal) {
+    g_target_optimal = (optimal != 0) ? 1 : 0;
+    return VG_LITE_SUCCESS;
+}
+
+vg_lite_uint32_t vg_lite_get_target_tiling(void) {
+    return g_target_optimal ? (vg_lite_uint32_t)VG_LITE_TILED
+                            : (vg_lite_uint32_t)VG_LITE_LINEAR;
+}
+
+vg_lite_error_t vg_lite_set_blit_msaa(vg_lite_uint32_t enable) {
+    vg_lite_vulkan_set_blit_msaa((int)(enable != 0));
+    return VG_LITE_SUCCESS;
+}
+
+vg_lite_uint32_t vg_lite_get_blit_msaa(void) {
+    return (vg_lite_uint32_t)g_blit_msaa;
 }
 
 #if VGLITE_BLIT_PERF

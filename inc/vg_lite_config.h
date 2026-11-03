@@ -5,26 +5,18 @@
  * vg_lite_config.h — central compile-time configuration for VGLite Vulkan backend.
  *
  * Override any macro with -D on the compile command line, e.g.:
- *   cmake -DCMAKE_C_FLAGS="-DVGLITE_BLIT_MSAA=0 -DVGLITE_BLIT_OBB=0" ...
+ *   cmake -DCMAKE_C_FLAGS="-DVGLITE_BLIT_PERF=0" ...
+ *
+ * NOTE: the former feature axes VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_MSAA /
+ * VGLITE_BLIT_OBB are NO LONGER compile-time macros. They are runtime
+ * switches now (single build covers all combinations):
+ *   - initial value:   env VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_MSAA /
+ *                      VGLITE_BLIT_OBB (0|1), read at vg_lite_init
+ *   - runtime switch:  vg_lite_set_target_tiling() / vg_lite_set_blit_msaa()
+ *                      / vg_lite_set_blit_obb_mode()
+ *   - query:           vg_lite_get_target_tiling() / vg_lite_get_blit_msaa()
+ *                      / vg_lite_get_blit_obb_mode()
  */
-
-/* =========================================================================
- * Blit configuration
- * ========================================================================= */
-
-/* Use 4x MSAA render pass for native-blend blit.
- * 1 = 4x MSAA (default), 0 = 1x no-MSAA (lower overhead). */
-#ifndef VGLITE_BLIT_MSAA
-#define VGLITE_BLIT_MSAA 1
-#endif
-
-/* Use OBB-driven vertex shader for blit (oriented bounding box quad instead of fullscreen triangle).
- * 1 = enable OBB optimization (default), 0 = original fullscreen triangle.
- * This controls the initial value of g_vk_ctx.use_obb_blit.
- * Runtime switching is still available via vg_lite_set_blit_obb_mode(). */
-#ifndef VGLITE_BLIT_OBB
-#define VGLITE_BLIT_OBB 1
-#endif
 
 /* =========================================================================
  * Performance profiling
@@ -51,22 +43,8 @@
 #define MAX_PIPELINE_CACHE 64
 #endif
 
-/* =========================================================================
- * Buffer tiling configuration
- * ========================================================================= */
-
-/* Use VK_IMAGE_TILING_OPTIMAL (GPU-private, DEVICE_LOCAL) for target buffers.
- * 0 = LINEAR (CPU-visible, default), 1 = OPTIMAL (GPU-optimal, requires staging).
- * When enabled, test cases that set target.tiled = VGLITE_TARGET_TILING
- * will get OPTIMAL tiling; sources stay LINEAR for CPU upload. */
-#ifndef VGLITE_TARGET_OPTIMAL
-#define VGLITE_TARGET_OPTIMAL 0
-#endif
-
-#if VGLITE_TARGET_OPTIMAL
-#define VGLITE_TARGET_TILING VG_LITE_TILED
-#else
-#define VGLITE_TARGET_TILING VG_LITE_LINEAR
+#ifndef MAX_SCISSOR_RECTS
+#define MAX_SCISSOR_RECTS 16
 #endif
 
 #ifndef MAX_PENDING_FB
@@ -77,8 +55,8 @@
 #define MAX_PENDING_DESC 64
 #endif
 
-#ifndef MAX_SCISSOR_RECTS
-#define MAX_SCISSOR_RECTS 16
-#endif
+/* Former buffer-tiling axis (VGLITE_TARGET_OPTIMAL / VGLITE_TARGET_TILING)
+ * removed — runtime switch now: vg_lite_set_target_tiling() /
+ * vg_lite_get_target_tiling(), env VGLITE_TARGET_OPTIMAL=0|1. */
 
 #endif /* VG_LITE_CONFIG_H */

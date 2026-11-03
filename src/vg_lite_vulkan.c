@@ -14,6 +14,11 @@ vk_context_t g_vk_ctx = {0};
  * cached objects first. */
 VkSampleCountFlagBits g_msaa_samples = VK_SAMPLE_COUNT_4_BIT;
 
+/* Runtime blit-path MSAA switch (former VGLITE_BLIT_MSAA compile macro).
+ * 1 = MSRTSS RP + native-msaa pipelines for blit, 0 = plain 1x RP +
+ * no-msaa pipelines. See vg_lite_vulkan.h for details. */
+int g_blit_msaa = 1;
+
 /* Live-buffer registry (weak references; buffers unregister in vg_lite_free) */
 #define MAX_MSAA_REGISTRY 512
 static buffer_internal_t *s_buffer_registry[MAX_MSAA_REGISTRY];
@@ -122,6 +127,24 @@ void vg_lite_vulkan_set_msaa_samples(int samples)
 
     g_msaa_samples = sc;
     fprintf(stderr, "[msaa] switched to %dx MSAA\n", samples);
+}
+
+void vg_lite_vulkan_set_blit_msaa(int enable)
+{
+    int val = enable ? 1 : 0;
+    if (!g_vk_ctx.device) {
+        /* pre-init: just record the value; blit reads it lazily */
+        g_blit_msaa = val;
+        return;
+    }
+    if (val == g_blit_msaa) return;
+
+    /* Pipelines/render passes embed the choice (native-msaa vs no-msaa);
+     * flush + invalidate so everything rebuilds lazily in the new mode. */
+    invalidate_all_msaa_state();
+    g_blit_msaa = val;
+    fprintf(stderr, "[msaa] blit path switched to %s\n",
+            val ? "MSRTSS MSAA" : "no-MSAA");
 }
 
 int vg_lite_vulkan_msrtss_enabled(void)
@@ -485,7 +508,9 @@ vg_lite_error_t vg_lite_vulkan_init(void)
     VK_CHECK(vkBindBufferMemory(g_vk_ctx.device, g_vk_ctx.clut_buffer, g_vk_ctx.clut_memory, 0));
     VK_CHECK(vkMapMemory(g_vk_ctx.device, g_vk_ctx.clut_memory, 0, VK_WHOLE_SIZE, 0, &g_vk_ctx.clut_mapped));
 
-    g_vk_ctx.use_obb_blit = VGLITE_BLIT_OBB;  /* OBB optimization, configurable via vg_lite_config.h */
+    g_vk_ctx.use_obb_blit = 1;  /* OBB default ON; runtime switch via
+                                  * vg_lite_set_blit_obb_mode(), initial
+                                  * override via the VGLITE_BLIT_OBB=0|1 env var. */
     return VG_LITE_SUCCESS;
 }
 

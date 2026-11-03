@@ -48,12 +48,12 @@ int main() {
 
     vg_lite_buffer_t target = {0};
     target.width = TW; target.height = TH; target.format = VG_LITE_BGRA8888;
-    target.tiled = VGLITE_TARGET_TILING;
+    target.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target));
 
     vg_lite_buffer_t src_red = {0}, src_blue = {0};
-    make_src(&src_red,  64, TH, 0xFF0000FF); /* BGRA: B=00 G=00 R=FF A=FF â†’ red */
-    make_src(&src_blue, 64, TH, 0xFFFF0000); /* BGRA: B=FF G=00 R=00 A=FF â†’ blue */
+    make_src(&src_red,  64, TH, 0xFF0000FF); /* BGRA: B=00 G=00 R=FF A=FF â†?red */
+    make_src(&src_blue, 64, TH, 0xFFFF0000); /* BGRA: B=FF G=00 R=00 A=FF â†?blue */
     if (!src_red.handle || !src_blue.handle) {
         error = VG_LITE_OUT_OF_MEMORY;
         goto ErrorHandler;
@@ -63,14 +63,14 @@ int main() {
     CHECK_ERROR(vg_lite_clear(&target, NULL, 0xFF000000));
     CHECK_ERROR(vg_lite_finish());
 
-    /* Step 2: Blit red source at (0,0) â€” full overwrite */
+    /* Step 2: Blit red source at (0,0) â€?full overwrite */
     {
         vg_lite_matrix_t m; vg_lite_identity(&m);
         vg_lite_translate(0.0f, 0.0f, &m);
         CHECK_ERROR(vg_lite_blit(&target, &src_red, &m, VG_LITE_BLEND_NONE, 0, VG_LITE_FILTER_POINT));
     }
 
-    /* Step 3: Blit blue source at (64,0) â€” full overwrite */
+    /* Step 3: Blit blue source at (64,0) â€?full overwrite */
     {
         vg_lite_matrix_t m; vg_lite_identity(&m);
         vg_lite_translate(64.0f, 0.0f, &m);
@@ -95,7 +95,7 @@ int main() {
         vg_lite_matrix_t m; vg_lite_identity(&m);
         vg_lite_translate(128.0f, 0.0f, &m);
         CHECK_ERROR(vg_lite_draw(&target, &path, VG_LITE_FILL_EVEN_ODD, &m,
-                                 VG_LITE_BLEND_SRC_OVER, 0xFF00FF00)); /* BGRA: B=00 G=FF R=00 A=FF â†’ green */
+                                 VG_LITE_BLEND_SRC_OVER, 0xFF00FF00)); /* BGRA: B=00 G=FF R=00 A=FF â†?green */
     }
 
     CHECK_ERROR(vg_lite_finish());

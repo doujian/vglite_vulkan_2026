@@ -2,9 +2,9 @@
  * test_blit_perf: A/B performance comparison between original fullscreen
  * blit triangle and OBB-optimized blit quad.
  *
- * Phase 1: Correctness â€” blit same source to two targets with mode=0 and
+ * Phase 1: Correctness â€?blit same source to two targets with mode=0 and
  *          mode=1, verify pixel-identical output.
- * Phase 2: Performance â€” for multiple source sizes, measure GPU time
+ * Phase 2: Performance â€?for multiple source sizes, measure GPU time
  *          for N blits in each mode using GPU timestamps.
  * Phase 3: Report [PERF] lines with ns measurements.
  *
@@ -60,12 +60,12 @@ int main() {
     /* Allocate targets */
     memset(&target, 0, sizeof(target));
     target.width = TW; target.height = TH; target.format = VG_LITE_BGRA8888;
-    target.tiled = VGLITE_TARGET_TILING;
+    target.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target));
 
     memset(&target_ref, 0, sizeof(target_ref));
     target_ref.width = TW; target_ref.height = TH; target_ref.format = VG_LITE_BGRA8888;
-    target_ref.tiled = VGLITE_TARGET_TILING;
+    target_ref.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target_ref));
 
     /* ===== Phase 1: Correctness Check ===== */
@@ -95,7 +95,7 @@ int main() {
         }
         vg_lite_finish();
 
-        /* Compare â€” only within the source rectangle (256x256 at origin).
+        /* Compare â€?only within the source rectangle (256x256 at origin).
          * Outside it, mode 0 (fullscreen, no discard) fills with CLAMP_TO_EDGE edge color,
          * while mode 1 (OBB) doesn't rasterize at all. Both are correct behaviors. */
         const uint32_t *p_ref = (const uint32_t*)vg_lite_buffer_read_ptr(&target_ref);

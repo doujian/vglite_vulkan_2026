@@ -263,6 +263,17 @@ extern vk_context_t g_vk_ctx;
 extern VkSampleCountFlagBits g_msaa_samples;
 void vg_lite_vulkan_set_msaa_samples(int samples);
 
+/* Runtime blit-path MSAA switch (replaces the former VGLITE_BLIT_MSAA
+ * compile-time macro; initial value from the VGLITE_BLIT_MSAA=0|1 env var
+ * at vg_lite_init, default 1).
+ * 1 = MSRTSS render passes + native-msaa pipelines for vg_lite_blit,
+ * 0 = plain 1x render passes + no-msaa pipelines.
+ * The draw path is not affected (always MSRTSS, same semantics as the old
+ * compile axis). Switching flushes pending work and invalidates every
+ * cached render pass, MSAA attachment and pipeline; they rebuild lazily. */
+extern int g_blit_msaa;
+void vg_lite_vulkan_set_blit_msaa(int enable);
+
 /* MSRTSS (multisampled render to single sampled) control. */
 int vg_lite_vulkan_msrtss_enabled(void);        /* 1 = active MSRTSS path */
 

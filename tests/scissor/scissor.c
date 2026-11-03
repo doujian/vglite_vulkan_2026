@@ -3,7 +3,7 @@
  * Resolution: 320 x 480, Format: VG_LITE_RGBA8888
  * Tests vg_lite_set_scissor / vg_lite_enable_scissor / vg_lite_disable_scissor
  *
- * Verification: Clear blue â†’ set scissor to left 160px â†’ draw octagon centered.
+ * Verification: Clear blue â†?set scissor to left 160px â†?draw octagon centered.
  * Expected: octagon only visible in left half, right half stays blue.
  */
 #include <stdio.h>
@@ -55,7 +55,7 @@ int main(int argc, const char *argv[])
     buffer.width = fb_width;
     buffer.height = fb_height;
     buffer.format = VG_LITE_RGBA8888;
-    buffer.tiled = VGLITE_TARGET_TILING;
+    buffer.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&buffer));
 
     /* Step 1: Clear entire buffer to blue */

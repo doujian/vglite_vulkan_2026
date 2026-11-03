@@ -111,7 +111,7 @@ int main(int argc, const char *argv[])
     fb.format = VG_LITE_RGBA8888;
     fb.width  = ALIGMENT(FB_W, 64);
     fb.height = FB_H;
-    fb.tiled  = VGLITE_TARGET_TILING;
+    fb.tiled  = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&fb));
 
     fail += run_case(VG_LITE_BLEND_NONE, 0xFFFFFFFF, "openvg_srgba_none.png");

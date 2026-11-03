@@ -89,12 +89,12 @@ static vg_lite_error_t Tiled_001(void)
     buffer.width = fb_width;
     buffer.height = fb_height;
     buffer.format = VG_LITE_RGB565;
-    buffer.tiled = VGLITE_TARGET_TILING;
+    buffer.tiled = vg_lite_get_target_tiling();
     error = vg_lite_allocate(&buffer);
     if (error == VG_LITE_NOT_SUPPORT) {
         printf("[fallback] RGB565 (B5G6R5) unsupported, retry with BGR565 (R5G6B5)\n");
         buffer.format = VG_LITE_BGR565;
-        buffer.tiled = VGLITE_TARGET_TILING;
+        buffer.tiled = vg_lite_get_target_tiling();
         error = vg_lite_allocate(&buffer);
     }
     CHECK_ERROR(error);
@@ -104,7 +104,7 @@ static vg_lite_error_t Tiled_001(void)
     tiled_buffer.format = VG_LITE_RGBA8888;
     tiled_buffer.width = buffer.width;
     tiled_buffer.height = buffer.height;
-    tiled_buffer.tiled = VGLITE_TARGET_TILING;
+    tiled_buffer.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&tiled_buffer));
 
     CHECK_ERROR(vg_lite_clear(&buffer, NULL, 0xFFFF0000));
@@ -132,14 +132,14 @@ static vg_lite_error_t Tiled_001(void)
     int mismatch1 = compare_png("golden/Tiled_001_1.png", "Tiled_001_1.png", 20);  /* tolerance raised: cross-env AA edge drift in scaled blit */
 
     if (mismatch0 < 0)
-        printf("  Tiled_001_0: golden not found â€” skipped\n");
+        printf("  Tiled_001_0: golden not found â€?skipped\n");
     else if (mismatch0 == 0)
         printf("  Tiled_001_0: PASS (golden match)\n");
     else
         printf("  Tiled_001_0: FAIL (%d pixels differ from golden)\n", mismatch0);
 
     if (mismatch1 < 0)
-        printf("  Tiled_001_1: golden not found â€” skipped\n");
+        printf("  Tiled_001_1: golden not found â€?skipped\n");
     else if (mismatch1 == 0)
         printf("  Tiled_001_1: PASS (golden match)\n");
     else

@@ -1,5 +1,5 @@
 /*
- * test_blit_chain â€” verify blit chain: same-target RP merge + target switch with
+ * test_blit_chain â€?verify blit chain: same-target RP merge + target switch with
  * previous target as source.
  *
  * No vg_lite_clear used. Single vg_lite_finish at the end.
@@ -57,7 +57,7 @@ int main(int argc, const char *argv[])
 
     /* Allocate buf_b just before first blit, CPU-init to green */
     buf_b.width = 128; buf_b.height = 128; buf_b.format = VG_LITE_BGRA8888;
-    buf_b.tiled = VGLITE_TARGET_TILING;
+    buf_b.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&buf_b));
     {
         int npix = (buf_b.stride / 4) * buf_b.height;
@@ -77,7 +77,7 @@ int main(int argc, const char *argv[])
 
     /* Allocate buf_c just before third blit, CPU-init to blue */
     buf_c.width = 128; buf_c.height = 128; buf_c.format = VG_LITE_BGRA8888;
-    buf_c.tiled = VGLITE_TARGET_TILING;
+    buf_c.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&buf_c));
     {
         int npix = (buf_c.stride / 4) * buf_c.height;
@@ -87,7 +87,7 @@ int main(int argc, const char *argv[])
         free(tmp);
     }
 
-    /* Blit 3: buf_b -> buf_c (buf_b was target, now source â€” tests barrier) */
+    /* Blit 3: buf_b -> buf_c (buf_b was target, now source â€?tests barrier) */
     CHECK_ERROR(vg_lite_blit(&buf_c, &buf_b, &matrix,
                              VG_LITE_BLEND_NONE, 0, VG_LITE_FILTER_POINT));
 

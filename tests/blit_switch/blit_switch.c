@@ -1,7 +1,7 @@
 /*
  * test_blit_switch: 9 consecutive BLEND_NONE blits to target A (full
  * overwrite, each source is a different solid color), then a 10th blit
- * that copies A â†’ B.
+ * that copies A â†?B.
  *
  * Tests:
  * 1. RP reuse across 9 consecutive blits (same target, no flush)
@@ -59,17 +59,17 @@ int main() {
     CHECK_ERROR(vg_lite_init(TW, TH));
     memset(&target_a, 0, sizeof(target_a));
     target_a.width = TW; target_a.height = TH; target_a.format = VG_LITE_BGRA8888;
-    target_a.tiled = VGLITE_TARGET_TILING;
+    target_a.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target_a));
 
     memset(&target_b, 0, sizeof(target_b));
     target_b.width = TW; target_b.height = TH; target_b.format = VG_LITE_BGRA8888;
-    target_b.tiled = VGLITE_TARGET_TILING;
+    target_b.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target_b));
 
     /* 9 consecutive BLEND_NONE blits to target_a.
      * Each overwrites fully; final color = colors[8] (gold 0xFFC0A040).
-     * NOTE: Do NOT call vg_lite_free or vg_lite_finish between blits â€”
+     * NOTE: Do NOT call vg_lite_free or vg_lite_finish between blits â€?
      * that would flush the RP and prevent reuse. */
     vg_lite_buffer_t srcs[9];
     for (int i = 0; i < 9; i++) {
@@ -80,7 +80,7 @@ int main() {
                                   0xFFFFFFFF, VG_LITE_FILTER_POINT));
     }
 
-    /* 10th blit: copy target_a â†’ target_b (switch target). */
+    /* 10th blit: copy target_a â†?target_b (switch target). */
     vg_lite_matrix_t m2; vg_lite_identity(&m2);
     CHECK_ERROR(vg_lite_blit(&target_b, &target_a, &m2, VG_LITE_BLEND_NONE,
                               0xFFFFFFFF, VG_LITE_FILTER_POINT));

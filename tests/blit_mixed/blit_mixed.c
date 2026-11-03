@@ -1,19 +1,19 @@
 /*
- * test_blit_mixed â€” stress test interleaving allocate / blit / draw / draw_pattern.
+ * test_blit_mixed â€?stress test interleaving allocate / blit / draw / draw_pattern.
  *
  * No vg_lite_clear used. Single vg_lite_finish at the end.
  * Buffers initialized via CPU memset.
  *
  * Sequence:
- *   allocate source1 (red, CPU) â†’ blit target <- source1          (native RP opens)
- *   allocate source2 (green)     â†’ blit target <- source2          (interrupts deferred RP)
+ *   allocate source1 (red, CPU) â†?blit target <- source1          (native RP opens)
+ *   allocate source2 (green)     â†?blit target <- source2          (interrupts deferred RP)
  *   vg_lite_draw(target)                                          (flush blits -> MSAA RP)
- *   allocate source3 (blue)      â†’ blit target <- source3          (flush MSAA -> no-MSAA RP)
- *   allocate source4 (yellow)    â†’ blit target <- source4          (same target RP merge)
+ *   allocate source3 (blue)      â†?blit target <- source3          (flush MSAA -> no-MSAA RP)
+ *   allocate source4 (yellow)    â†?blit target <- source4          (same target RP merge)
  *   vg_lite_draw_pattern(target)                                  (flush blits -> MSAA RP)
- *   allocate source5 (magenta)   â†’ blit target <- source5          (flush pattern RP -> no-MSAA RP)
- *   allocate source6 (cyan)      â†’ blit target <- source6          (same target RP merge)
- *   allocate target2             â†’ blit target2 <- target          (target becomes source)
+ *   allocate source5 (magenta)   â†?blit target <- source5          (flush pattern RP -> no-MSAA RP)
+ *   allocate source6 (cyan)      â†?blit target <- source6          (same target RP merge)
+ *   allocate target2             â†?blit target2 <- target          (target becomes source)
  *   finish
  *   verify target2 == target pixel-for-pixel, target == cyan
  */
@@ -92,7 +92,7 @@ int main(int argc, const char *argv[])
 
     /* Setup target: CPU fill dark gray */
     target.width = W; target.height = H; target.format = VG_LITE_BGRA8888;
-    target.tiled = VGLITE_TARGET_TILING;
+    target.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target));
     cpu_fill(&target, 0xFF202020);
 
@@ -117,7 +117,7 @@ int main(int argc, const char *argv[])
     CHECK_ERROR(vg_lite_blit(&target, &src[1], &id_mat,
                              VG_LITE_BLEND_NONE, 0, VG_LITE_FILTER_POINT));
 
-    /* vg_lite_draw(target) â€” flush blits, switch to MSAA RP */
+    /* vg_lite_draw(target) â€?flush blits, switch to MSAA RP */
     {
         vg_lite_path_t path;
         memset(&path, 0, sizeof(path));
@@ -150,7 +150,7 @@ int main(int argc, const char *argv[])
     CHECK_ERROR(vg_lite_blit(&target, &src[3], &id_mat,
                              VG_LITE_BLEND_NONE, 0, VG_LITE_FILTER_POINT));
 
-    /* vg_lite_draw_pattern(target) â€” flush blits, switch to MSAA RP */
+    /* vg_lite_draw_pattern(target) â€?flush blits, switch to MSAA RP */
     {
         vg_lite_path_t ppath;
         memset(&ppath, 0, sizeof(ppath));
@@ -193,7 +193,7 @@ int main(int argc, const char *argv[])
 
     /* --- allocate target2 --- */
     target2.width = W; target2.height = H; target2.format = VG_LITE_BGRA8888;
-    target2.tiled = VGLITE_TARGET_TILING;
+    target2.tiled = vg_lite_get_target_tiling();
     CHECK_ERROR(vg_lite_allocate(&target2));
 
     /* blit target2 <- target (target was render target, now is source) */

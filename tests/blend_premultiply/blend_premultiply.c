@@ -35,7 +35,7 @@ int main(int argc, const char *argv[])
 
     CHECK_ERROR(vg_lite_init(32, 32));
 
-    dst.tiled = VGLITE_TARGET_TILING;
+    dst.tiled = vg_lite_get_target_tiling();
     loaded = (vg_lite_load_raw(&dst, "landscape.raw") == 0);
     if (!loaded) loaded = (vg_lite_load_raw(&dst, "data/landscape.raw") == 0);
     if (!loaded) loaded = (vg_lite_load_raw(&dst, "../tests/data/landscape.raw") == 0);

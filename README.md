@@ -79,12 +79,29 @@ The MSAA sample count is runtime-configurable between 2x and 4x (default 4x):
 - Env var `VGLITE_MSAA_SAMPLES=2|4` — selects the sample count at `vg_lite_init` time.
 - Render passes, MSAA attachments and pipeline multisample state all read the global `g_msaa_samples`; shaders have no sample-count assumptions.
 
+### Runtime Feature Switches (Tiling × blit-MSAA × OBB — single build)
+
+The three former compile-time feature axes are **runtime switches** now — one build covers all 8 configurations (see `docs/runtime_switch_design.md`):
+
+| Axis | Env var (initial value at `vg_lite_init`) | Runtime API | Getter | Default |
+|------|-------------------------------------------|-------------|--------|---------|
+| Target tiling | `VGLITE_TARGET_OPTIMAL=0\|1` | `vg_lite_set_target_tiling()` | `vg_lite_get_target_tiling()` → `VG_LITE_TILED`/`VG_LITE_LINEAR` | LINEAR |
+| Blit-path MSAA | `VGLITE_BLIT_MSAA=0\|1` | `vg_lite_set_blit_msaa()` | `vg_lite_get_blit_msaa()` | MSRTSS MSAA |
+| Blit geometry | `VGLITE_BLIT_OBB=0\|1` | `vg_lite_set_blit_obb_mode()` | `vg_lite_get_blit_obb_mode()` | OBB quad |
+
+Notes:
+- Tests that want "the tiling under test" assign `buffer.tiled = vg_lite_get_target_tiling()` before `vg_lite_allocate`; the tiling switch only affects later allocations.
+- The blit-MSAA switch toggles **only** `vg_lite_blit` (MSRTSS RP + native-msaa pipelines vs plain 1x RP + no-msaa pipelines, matching the former compile axis). `vg_lite_draw` always renders MSRTSS.
+- Switching blit MSAA flushes pending work and invalidates cached render passes / pipelines; they rebuild lazily.
+- Dump routing (`dump_lin_msaa_obb/` … `dump_opt_nomsaa_noobb/`) composes the directory name from the live switch state at save time.
+- Sweep all 8 runtime configurations against one build: `.\run-tests.ps1 -All -Matrix` (Windows) or set the three env vars per run.
+
 ### MSRTSS (Multisampled Render to Single Sampled) — required
 
 MSRTSS via `VK_EXT_multisampled_render_to_single_sampled` is the **only** MSAA mechanism: the backend renders with N-sample rasterization into 1x attachments (the hardware loads the 1x content replicated to all samples at render-pass begin and resolves back to 1x at store). The legacy 4x sidecar path (4x color attachment + explicit fullscreen-triangle seed) has been removed.
 
-- `vg_lite_init` **fails** with a clear error message when the driver does not expose `VK_EXT_multisampled_render_to_single_sampled` (e.g. the Intel Windows driver). Run the tests on a driver that has it — e.g. lavapipe (Mesa software rasterizer): `VK_DRIVER_FILES=D:\tools\mesa\lvp\x64\lvp_icd.x86_64.json`.
-- Verified on lavapipe: full suite 46/46 PASS on all 8 build configurations after the legacy-path removal. One confirm run on a real tile-based GPU is still recommended before production.
+- `vg_lite_init` **fails** with a clear error message when the driver does not expose `VK_EXT_multisampled_render_to_single_sampled` (e.g. the Intel Windows driver). Run the tests on a driver that has it — e.g. lavapipe (Mesa software rasterizer): `VK_DRIVER_FILES=<path>\lvp_icd.x86_64.json` (`run-tests.ps1` auto-detects `%USERPROFILE%\tools\mesa\extracted\x64\`).
+- Verified on lavapipe: full suite passes on all 8 runtime configurations of the single build (swept via env vars). One confirm run on a real tile-based GPU is still recommended before production.
 
 
 ## Build
@@ -101,23 +118,22 @@ Requirements:
 ./build.sh run      # Build and run tests
 ```
 
+There are **no feature compile flags** — Tiling / blit-MSAA / OBB are runtime switches (see above). A single build covers the full 8-configuration matrix.
+
 ### Buffer Tiling Mode
 
-The backend supports two image tiling modes, controlled by `VGLITE_TARGET_OPTIMAL`:
+The backend supports two image tiling modes, selected at runtime via `vg_lite_set_target_tiling()` (initial value: env `VGLITE_TARGET_OPTIMAL=0|1`, read at `vg_lite_init`):
 
-| Mode | Flag | Memory Type | Description |
-|------|------|------------|-------------|
-| LINEAR (default) | `-DVGLITE_TARGET_OPTIMAL=OFF` | HOST_VISIBLE | CPU-direct pointer access, original behavior |
-| OPTIMAL | `-DVGLITE_TARGET_OPTIMAL=ON` | DEVICE_LOCAL | GPU-private memory, staging transfer for CPU access |
+| Mode | Switch | Memory Type | Description |
+|------|--------|-------------|-------------|
+| LINEAR (default) | `vg_lite_set_target_tiling(0)` | HOST_VISIBLE | CPU-direct pointer access, original behavior |
+| OPTIMAL | `vg_lite_set_target_tiling(1)` | DEVICE_LOCAL | GPU-private memory, staging transfer for CPU access |
 
 ```bash
-# LINEAR mode (default)
-cmake -B build -DVGLITE_TARGET_OPTIMAL=OFF
+# Single build; pick the tiling per run via env (or API inside the test)
+cmake -B build
 cmake --build build
-
-# OPTIMAL mode
-cmake -B build_tiled -DVGLITE_TARGET_OPTIMAL=ON
-cmake --build build_tiled
+VGLITE_TARGET_OPTIMAL=1 ./build/tests/test_optimal_roundtrip
 ```
 
 In OPTIMAL mode, CPU access to buffer pixels goes through staging buffers via:
@@ -125,7 +141,7 @@ In OPTIMAL mode, CPU access to buffer pixels goes through staging buffers via:
 - `vg_lite_buffer_download(buf, dst)` — download
 - `vg_lite_buffer_read_ptr(buf)` — cached read-only pointer
 
-Test PNG outputs are automatically routed to `dump_linear/` or `dump_optimal/` subdirectories.
+Test PNG/raw outputs are automatically routed to configuration-specific subdirectories (`dump_<lin|opt>_<msaa|nomsaa>_<obb|noobb>/`, composed from the live switch state at save time).
 
 ### Shader System
 

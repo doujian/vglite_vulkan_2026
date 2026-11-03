@@ -22,7 +22,7 @@ int main(int argc, char *argv[])
     buffer.width  = width;
     buffer.height = height;
     buffer.format = VG_LITE_RGBA8888;
-    buffer.tiled = VGLITE_TARGET_TILING;
+    buffer.tiled = vg_lite_get_target_tiling();
 
     error = vg_lite_allocate(&buffer);
     if (error != VG_LITE_SUCCESS) {

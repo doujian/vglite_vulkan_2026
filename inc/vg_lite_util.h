@@ -27,7 +27,10 @@ vg_lite_error_t vg_lite_dump_raw(const char *tag, vg_lite_buffer_t *buffer);
 void vg_lite_dump_enable_host_optimal(int enable);
 
 /* Returns the configuration-specific dump subdirectory that
- * vg_lite_save_png routes output into (e.g. "dump_lin_msaa_obb"). */
+ * vg_lite_save_png routes output into (e.g. "dump_lin_msaa_obb").
+ * Composed at runtime from the live tiling/blit-MSAA/OBB switch state
+ * (see vg_lite_get_target_tiling / vg_lite_get_blit_msaa /
+ * vg_lite_get_blit_obb_mode), reflecting the state at call time. */
 const char *vg_lite_dump_subdir(void);
 
 #ifdef __cplusplus

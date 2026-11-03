@@ -12,31 +12,25 @@
 #include <direct.h>
 #endif
 
-/* Configuration-specific dump directory name (string literal).
- * Encodes all 3 compile-time axes: tiling + MSAA + OBB.
- * Examples: "dump_lin_msaa_obb", "dump_opt_nomsaa_noobb" */
-#define DUMP_NAME0(t, m, o)  "dump_" #t "_" #m "_" #o
-#define DUMP_NAME(t, m, o)    DUMP_NAME0(t, m, o)
-#if VGLITE_TARGET_OPTIMAL
-    #define DUMP_TILING opt
-#else
-    #define DUMP_TILING lin
-#endif
-#if VGLITE_BLIT_MSAA
-    #define DUMP_MSAA msaa
-#else
-    #define DUMP_MSAA nomsaa
-#endif
-#if VGLITE_BLIT_OBB
-    #define DUMP_OBB obb
-#else
-    #define DUMP_OBB noobb
-#endif
-#define DUMP_SUBDIR DUMP_NAME(DUMP_TILING, DUMP_MSAA, DUMP_OBB)
+/* Configuration-specific dump directory name.
+ * Composed at RUNTIME from the current feature switches (the former
+ * compile-time axes), encoding all 3 axes: tiling + MSAA + OBB.
+ * Examples: "dump_lin_msaa_obb", "dump_opt_nomsaa_noobb".
+ * The name reflects the switch state at save time, so one build sweeping
+ * the runtime configurations still routes outputs into distinct dirs. */
+static const char *dump_subdir(void)
+{
+    static char name[64];
+    snprintf(name, sizeof(name), "dump_%s_%s_%s",
+             (vg_lite_get_target_tiling() == VG_LITE_TILED) ? "opt" : "lin",
+             vg_lite_get_blit_msaa() ? "msaa" : "nomsaa",
+             vg_lite_get_blit_obb_mode() ? "obb" : "noobb");
+    return name;
+}
 
 const char *vg_lite_dump_subdir(void)
 {
-    return DUMP_SUBDIR;
+    return dump_subdir();
 }
 
 /* Read a little-endian 32-bit integer from file */
@@ -235,12 +229,12 @@ int vg_lite_save_png(const char *name, vg_lite_buffer_t *buffer)
 
     /* Route PNG output to configuration-specific subdirectory for visual inspection. */
 #if defined(_WIN32)
-    _mkdir(DUMP_SUBDIR);
+    _mkdir(dump_subdir());
 #else
-    mkdir(DUMP_SUBDIR, 0755);
+    mkdir(dump_subdir(), 0755);
 #endif
     char outpath[512];
-    snprintf(outpath, sizeof(outpath), "%s/%s", DUMP_SUBDIR, name);
+    snprintf(outpath, sizeof(outpath), "%s/%s", dump_subdir(), name);
 
     int ok = stbi_write_png(outpath, buffer->width, buffer->height, 4, rgba, buffer->width * 4);
     printf("stbi_write_png result: %d (w=%d, h=%d) -> %s\n", ok, buffer->width, buffer->height, outpath);
@@ -293,11 +287,11 @@ void vg_lite_fb_close(vg_lite_buffer_t *buffer) { (void)buffer; }
 const char *vg_lite_dump_dir(void)
 {
 #if defined(_WIN32)
-    _mkdir(DUMP_SUBDIR);
+    _mkdir(dump_subdir());
 #else
-    mkdir(DUMP_SUBDIR, 0755);
+    mkdir(dump_subdir(), 0755);
 #endif
-    return DUMP_SUBDIR;
+    return dump_subdir();
 }
 
 void vg_lite_save_raw(const char *name, vg_lite_buffer_t *buffer)
@@ -306,12 +300,12 @@ void vg_lite_save_raw(const char *name, vg_lite_buffer_t *buffer)
 
     /* Route to same configuration-specific subdirectory as PNG output. */
 #if defined(_WIN32)
-    _mkdir(DUMP_SUBDIR);
+    _mkdir(dump_subdir());
 #else
-    mkdir(DUMP_SUBDIR, 0755);
+    mkdir(dump_subdir(), 0755);
 #endif
     char outpath[512];
-    snprintf(outpath, sizeof(outpath), "%s/%s", DUMP_SUBDIR, name);
+    snprintf(outpath, sizeof(outpath), "%s/%s", dump_subdir(), name);
     FILE *fp = fopen(outpath, "wb");
     if (!fp) return;
 

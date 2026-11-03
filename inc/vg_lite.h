@@ -1074,6 +1074,32 @@ typedef unsigned int        vg_lite_color_t;
      * Returns VG_LITE_NOT_SUPPORT when the device rejects the request. */
     vg_lite_error_t vg_lite_set_msaa_samples(int samples);
 
+    /* Set the blit-path MSAA switch (replaces the former VGLITE_BLIT_MSAA
+     * compile-time macro). 1 = MSRTSS render passes + native-msaa blit
+     * pipelines (default), 0 = plain 1x render passes + no-msaa pipelines.
+     * Only vg_lite_blit is affected; vg_lite_draw always renders MSRTSS.
+     * Flushes pending work and invalidates render-pass / pipeline caches;
+     * they rebuild lazily in the new mode. Initial value configurable at
+     * init time via the VGLITE_BLIT_MSAA=0|1 environment variable. */
+    vg_lite_error_t vg_lite_set_blit_msaa(vg_lite_uint32_t enable);
+
+    /* Get the blit-path MSAA switch (1 or 0). */
+    vg_lite_uint32_t vg_lite_get_blit_msaa(void);
+
+    /* Set the default target-buffer tiling (replaces the former
+     * VGLITE_TARGET_OPTIMAL compile-time macro). 1 = buffers allocated with
+     * the default tiling (vg_lite_get_target_tiling()) use VG_LITE_TILED
+     * (VK_IMAGE_TILING_OPTIMAL, DEVICE_LOCAL + staging), 0 = VG_LITE_LINEAR
+     * (default). Only affects buffers allocated after the switch. Initial
+     * value configurable at init time via the VGLITE_TARGET_OPTIMAL=0|1
+     * environment variable. */
+    vg_lite_error_t vg_lite_set_target_tiling(vg_lite_uint32_t optimal);
+
+    /* Get the current default target tiling (VG_LITE_TILED or
+     * VG_LITE_LINEAR). Tests assign this to buffer.tiled when they want
+     * "the tiling under test". */
+    vg_lite_uint32_t vg_lite_get_target_tiling(void);
+
     /* Get the VGLite driver information. */
     vg_lite_error_t vg_lite_get_info(vg_lite_info_t* info);
 

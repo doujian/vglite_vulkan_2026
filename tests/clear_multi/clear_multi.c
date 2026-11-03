@@ -1,7 +1,7 @@
 /* Guards the multi-buffer pending-clear bug:
  *   g_pending_clear_buffer was a single global slot. Sequence
  *   clear(A); clear(B); finish();  materialized only B's clear (the slot
- *   was overwritten), silently dropping A's clear â€” readback of A returned
+ *   was overwritten), silently dropping A's clear â€?readback of A returned
  *   stale pixels. Same for vg_lite_buffer_read_ptr(A) (it flushed the
  *   global slot, not A).
  *
@@ -25,7 +25,7 @@ static int case_fullscreen_fullscreen(void)
     memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b));
     a.width = b.width = 64; a.height = b.height = 64;
     a.format = b.format = VG_LITE_RGBA8888;
-    a.tiled = b.tiled = VGLITE_TARGET_TILING;
+    a.tiled = b.tiled = vg_lite_get_target_tiling();
 
     if (vg_lite_allocate(&a) || vg_lite_allocate(&b)) {
         printf("  allocate failed\n");
@@ -63,7 +63,7 @@ static int case_partial_fullscreen(void)
     memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b));
     a.width = b.width = 64; a.height = b.height = 64;
     a.format = b.format = VG_LITE_RGBA8888;
-    a.tiled = b.tiled = VGLITE_TARGET_TILING;
+    a.tiled = b.tiled = vg_lite_get_target_tiling();
 
     if (vg_lite_allocate(&a) || vg_lite_allocate(&b)) {
         printf("  allocate failed\n");
@@ -101,7 +101,7 @@ static int case_read_ptr_no_finish(void)
     memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b));
     a.width = b.width = 64; a.height = b.height = 64;
     a.format = b.format = VG_LITE_RGBA8888;
-    a.tiled = b.tiled = VGLITE_TARGET_TILING;
+    a.tiled = b.tiled = vg_lite_get_target_tiling();
 
     if (vg_lite_allocate(&a) || vg_lite_allocate(&b)) {
         printf("  allocate failed\n");
@@ -110,7 +110,7 @@ static int case_read_ptr_no_finish(void)
 
     vg_lite_clear(&a, NULL, 0xFF00FFFF);   /* A yellow */
     vg_lite_clear(&b, NULL, 0xFFFF00FF);   /* B magenta */
-    /* NO finish â€” read_ptr must flush A's pending clear itself */
+    /* NO finish â€?read_ptr must flush A's pending clear itself */
     {
         const uint8_t *mem = (const uint8_t *)vg_lite_buffer_read_ptr(&a);
         int bad = 0;
