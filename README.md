@@ -8,9 +8,10 @@ VGLite API implementation based on Vulkan. Provides `vg_lite_clear`, `vg_lite_bl
 inc/vg_lite.h            - VGLite public API declarations
 inc/vg_lite_util.h       - Utility API declarations
 src/vg_lite.c            - Main API implementation (clear, blit, init, finish, matrix, vg_lite_init_path)
-src/vg_lite_vulkan.c     - Vulkan device/context/pipeline/scissor management
-src/vg_lite_vulkan.h     - Vulkan context, buffer_internal_t, scissor state
+src/vg_lite_vulkan.c     - Vulkan device/context/pipeline/scissor managementsrc/vg_lite_vulkan.h     - Vulkan context, buffer_internal_t, scissor state
 src/vg_lite_draw.c       - Path drawing (fill, stroke, pattern, gradient)
+src/vg_lite_batch.c      - Deferred command emission (op queue + flush-time renderpass synthesis)
+src/vg_lite_batch.h      - Batch op types/struct and queue API
 src/vg_lite_gradient.c   - Linear/radial gradient texture generation
 src/vg_lite_format.c     - Pixel format conversion (format→Vulkan mapping, bpp)
 src/vg_lite_math.h       - 3x3 matrix helpers (mat3_multiply, mat3_inverse)
@@ -18,12 +19,13 @@ src/vlc_parser.c         - VLC path data parser (S8/S16/S32/FP32, absolute+relat
 src/tessellator.c        - Path tessellation (triangulation, even-odd/non-zero fill)
 src/shader_loader.c      - Runtime .spv file loader (multi-path search, replaces embedded headers)
 src/shader_loader.h      - Shader loader API: load_shader_module()
-shaders/blit.vert        - Blit vertex shader (full-screen triangle)
-shaders/blit_obb.vert    - Blit vertex shader (OBB quad, TRIANGLE_STRIP 4 verts from push constants)
-shaders/blit.frag        - Blit fragment shader (shader-blend path, MSAA)
-shaders/blit_native.frag - Blit fragment shader (hardware-blend path, 4x MSAA + seed)
-shaders/draw.vert        - Draw vertex shader
+shaders/blit.vert        - Blit vertex shader (the ONLY one: OBB quad, TRIANGLE_STRIP 4 verts from push-constant corners; the "fullscreen" blit feeds an axis-aligned target-covering quad)
+shaders/blit_native.frag - Blit fragment shader (OBB quad pipelines, no UV discard)
+shaders/blit_native_fs.frag - Blit fragment shader (fullscreen-quad pipelines, discards out-of-bounds UVs)
+shaders/draw.vert        - Draw vertex shader (cover pass)
 shaders/draw.frag        - Draw fragment shader
+shaders/stencil.vert     - Shared stencil pass vertex shader (ALL draw families; PC = single 48B mat3 path_matrix, std140 columns, no transpose)
+shaders/stencil.frag     - Null stencil fragment shader (empty main - colorWriteMask=0; every pipeline needs a frag stage)
 shaders/gradient.vert    - Linear gradient vertex shader
 shaders/gradient.frag    - Linear gradient fragment shader
 shaders/pattern.vert     - Pattern fill vertex shader
@@ -43,8 +45,8 @@ docs/vg_lite_draw.md     - vg_lite_draw API documentation
 - **vg_lite_allocate / vg_lite_free** - Buffer allocation via Vulkan memory
 - **vg_lite_clear** - Full or rectangle clear with solid color
 - **vg_lite_blit** - Blit with 3x3 matrix transform, format conversion, blend modes
-- **OBB blit optimization** - Dynamic vertex shader computes tight quad from source OBB, reducing rasterized fragments by up to 17x for small sources (runtime switch via `vg_lite_set_blit_obb_mode()`)
-- **vg_lite_draw** - Path fill with tessellation (even-odd fill rule; blend modes via per-blend cover pipeline)
+- **OBB blit optimization** - All blits rasterize an OBB quad via the single `blit.vert` vertex shader; with the OBB switch on, the quad is the tight transformed source OBB, reducing rasterized fragments by up to 17x for small sources (runtime switch via `vg_lite_set_blit_obb_mode()`; off = axis-aligned quad covering the target)
+- **vg_lite_draw** - Path fill with tessellation (EVEN_ODD / NON_ZERO fill rules; blend modes via per-blend cover pipeline)
 - **vg_lite_init_path** - Programmatic path creation (bounding box, quality, format, data)
 - **vg_lite_draw_grad** - Linear gradient fill with dedicated Vulkan shaders
 - **vg_lite_draw_radial_grad** - Radial gradient fill
@@ -54,21 +56,34 @@ docs/vg_lite_draw.md     - vg_lite_draw API documentation
 - **Matrix ops** - identity, translate, scale, rotate
 - **Blend modes**: NONE, SRC_OVER, DST_OVER, SRC_IN, DST_IN, MULTIPLY, SCREEN, DARKEN, LIGHTEN, ADDITIVE, SUBTRACT, NORMAL_LVGL, ADDITIVE_LVGL, SUBTRACT_LVGL, MULTIPLY_LVGL, OpenVG premultiplied modes
 - **Image modes**: NONE (color only), NORMAL, MULTIPLY, STENCIL, RECOLOR
-- **Pixel formats**: RGBA8888, BGRA8888, ARGB8888, ABGR8888, RGBX8888, BGRX8888, RGB565, BGR565, RGBA4444, BGRA4444, RGBA5551, BGRA5551, ARGB1555, ABGR1555, A8, A4, L8, INDEX_8, OPENVG_sRGBA_8888 (OpenVG MSB-first sRGBA, layout = ABGR8888, VK _SRGB auto sRGB→linear decode on sample)
+- **Pixel formats**: RGBA8888, BGRA8888, ARGB8888, ABGR8888, RGBX8888, BGRX8888, RGB565, BGR565, RGBA4444, BGRA4444, RGBA5551, BGRA5551, ARGB1555, ABGR1555, A8, A4, L8, INDEX_8, VG_LITE_R8G8B8_SRGB (true 24bpp: packed [R,G,B] bytes, byte layout identical to the Vulkan image, no alpha — opaque; hardware sRGB→linear decode on sample; source-only — not a render target. NO shadow buffer: LINEAR = direct host mapping per rowPitch, OPTIMAL = staging upload/download. No fallback: `vg_lite_allocate` FAILS with `VG_LITE_NOT_SUPPORT` and a clear message when the device has no VK_FORMAT_R8G8B8_SRGB image for the requested tiling — e.g. lavapipe)
 - **Filters**: POINT, LINEAR, BI_LINEAR
 - **VLC path opcodes**: MOVE/LINE/QUAD/CUBIC (absolute + relative), END (auto-close)
 
 ### Blit Path
 
-All blits use the native path: `blit_native.frag` (OBB quad) / `blit_native_fs.frag` (fullscreen triangle) with Vulkan hardware pipeline blend (e.g. SRC_OVER = ONE, ONE_MINUS_SRC_ALPHA). Pipelines are cached per (VkFormat, blend group); render passes are generic per format. Under MSRTSS the target's content is seeded into the 1x resolve attachment via `vkCmdCopyImage` before each new render pass so hardware blend reads the correct dst (needed when the target was filled externally, e.g. CPU-loaded via `vg_lite_load_raw`). Single-channel targets are handled by shader output flags (A8 -> alpha, L8 -> luminance) and seed through identity views. The legacy shader-blend path (`blit.frag`) is currently disabled in code.
+All blits use the native path with a single OBB-quad vertex shader (`blit.vert`): the `VGLITE_BLIT_OBB`-on path feeds the transformed source-OBB corners, the off path an axis-aligned quad covering the whole target; both are 4-vertex TRIANGLE_STRIP quads. The fragment shader is `blit_native.frag` for OBB quads / `blit_native_fs.frag` (UV discard) for fullscreen quads, with Vulkan hardware pipeline blend (e.g. SRC_OVER = ONE, ONE_MINUS_SRC_ALPHA). `vg_lite_blit` is fixed 1x: blit-only segments render in a plain no-MSAA render pass with mode-1 no-msaa pipelines; mixed draw+blit segments render in the 4x MSRTSS render pass with mode-2 native-MSAA blit pipelines. Pipelines are cached per (VkFormat, blend group); render passes are generic per format. Single-channel targets are handled by shader output flags (A8 -> alpha, L8 -> luminance) and seed through identity views. The legacy shader-blend path (`blit.frag`) was deleted (dead since the native-blend migration).
+
+### Shared Stencil Layer
+
+All four draw families (plain fill, pattern, linear gradient, radial gradient) share ONE stencil layer for the first pass of the two-pass stencil→cover scheme: a single pipeline pair (`shaders/stencil.vert` + null `shaders/stencil.frag`) whose layout has 0 descriptor sets and one 48B push constant — the `path_matrix` (std140 column packing, no in-shader transpose). The stencil pass consumes only path geometry, never paint, so no per-family shader/layout cloning is needed. The fill rule selects the variant: EVEN_ODD = passOp INVERT with 0x01 masks; NON_ZERO = front INCREMENT_AND_WRAP / back DECREMENT_AND_WRAP with writeMask 0xFF (sign-agnostic under cull NONE). All families honor `fill_rule` this way (plain draw / gradient previously ignored it). The pair is invalidated with every other pipeline on the MSAA sample-count switch and rebuilt lazily.
+
+### Deferred Batch Emission (op queue)
+
+`vg_lite_blit` / `vg_lite_draw*` calls do **not** emit Vulkan commands directly. Each call captures all CPU-side state (matrices/push constants, pipeline handles, buffer handles, scissor, pending-clear snapshot) into a `vg_lite_batch_op_t` and enqueues it (`src/vg_lite_batch.c`). Emission happens at flush time (`vg_lite_finish`, `vg_lite_flush`, `vg_lite_close`, or a forced drain), where the queue is split into same-target segments:
+
+- **Blit-only segments** render in one 1x no-MSAA render pass (mode-1 no-msaa pipelines) — consecutive blits to the same target share a single RP.
+- **Segments containing any draw op** render in ONE 4x MSRTSS render pass (mode-2 native-MSAA blit pipelines + draw pipelines, single subpass).
+- Per segment: MSAA state of the target and all sources is resolved (dedup by buffer), host-write → shader-read barriers are inserted per unique source image, and the MSRTSS seed (`vkCmdCopyImage`, still used by the draw path and `seed_msaa`) runs before RP begin when needed. A 1x segment marks the next MSRTSS segment for re-seed.
+- Safety drains (`vg_lite_batch_drain_if_referenced`) flush ops referencing a buffer before `vg_lite_free`, CPU sync/read paths (`vg_lite_buffer_write`, `vg_lite_buffer_read_ptr`, A4/ARGB sync), `vg_lite_upload_buffer(s)` and MSAA state invalidation — preserving API-order semantics.
 
 ### Delayed Clear Optimization
 
-Fullscreen `vg_lite_clear` (rect==NULL or covers entire target) is deferred — no GPU operations are executed immediately. The clear color is stored as pending state on the target buffer. When the next `vg_lite_blit` or `vg_lite_draw` targets the same buffer, the clear is merged into the render pass begin:
+Fullscreen `vg_lite_clear` (rect==NULL or covers entire target) is deferred — no GPU operations are executed immediately. The clear color is stored as pending state on the target buffer. When the next `vg_lite_blit` or `vg_lite_draw` targets the same buffer, the clear is snapshotted into the enqueued op and merged into the segment's render pass at flush time:
 
-- **no-MSAA path**: clear and blit/draw share a single render pass (saves 1 RP open/close).
-- **MSRTSS path (the only MSAA path)**: the pending clear is consumed by the render pass itself — fullscreen clear via `loadOp=CLEAR`, partial clear via `vkCmdClearAttachments` right after RP begin (all MSRTSS attachments are 1x).
-- **Flush points**: `vg_lite_finish` and `vg_lite_buffer_read_ptr` automatically flush any unconsumed pending clear.
+- **no-MSAA segments (blit-only)**: clear and blits share a single render pass (saves 1 RP open/close).
+- **MSRTSS segments (any draw op)**: the pending clear is consumed by the render pass itself — fullscreen clear via `loadOp=CLEAR`, partial clear via `vkCmdClearAttachments` right after RP begin (all MSRTSS attachments are 1x).
+- **Flush points**: `vg_lite_finish`, `vg_lite_flush` and `vg_lite_buffer_read_ptr` automatically flush any unconsumed pending clear (and any queued ops).
 - **Partial clear** (rect != fullscreen): also deferred into the next render pass; unconsumed ones are flushed at the flush points above.
 
 ### Runtime MSAA Sample Count (2x / 4x)
@@ -79,29 +94,26 @@ The MSAA sample count is runtime-configurable between 2x and 4x (default 4x):
 - Env var `VGLITE_MSAA_SAMPLES=2|4` — selects the sample count at `vg_lite_init` time.
 - Render passes, MSAA attachments and pipeline multisample state all read the global `g_msaa_samples`; shaders have no sample-count assumptions.
 
-### Runtime Feature Switches (Tiling × blit-MSAA × OBB — single build)
+### Runtime Feature Switches (Tiling × OBB — single build)
 
-The three former compile-time feature axes are **runtime switches** now — one build covers all 8 configurations (see `docs/runtime_switch_design.md`):
+The two remaining former compile-time feature axes are **runtime switches** now — one build covers all 4 configurations (see `docs/runtime_switch_design.md`; the blit-MSAA axis was removed: `vg_lite_blit` is fixed 1x):
 
 | Axis | Env var (initial value at `vg_lite_init`) | Runtime API | Getter | Default |
 |------|-------------------------------------------|-------------|--------|---------|
 | Target tiling | `VGLITE_TARGET_OPTIMAL=0\|1` | `vg_lite_set_target_tiling()` | `vg_lite_get_target_tiling()` → `VG_LITE_TILED`/`VG_LITE_LINEAR` | LINEAR |
-| Blit-path MSAA | `VGLITE_BLIT_MSAA=0\|1` | `vg_lite_set_blit_msaa()` | `vg_lite_get_blit_msaa()` | MSRTSS MSAA |
 | Blit geometry | `VGLITE_BLIT_OBB=0\|1` | `vg_lite_set_blit_obb_mode()` | `vg_lite_get_blit_obb_mode()` | OBB quad |
 
 Notes:
 - Tests that want "the tiling under test" assign `buffer.tiled = vg_lite_get_target_tiling()` before `vg_lite_allocate`; the tiling switch only affects later allocations.
-- The blit-MSAA switch toggles **only** `vg_lite_blit` (MSRTSS RP + native-msaa pipelines vs plain 1x RP + no-msaa pipelines, matching the former compile axis). `vg_lite_draw` always renders MSRTSS.
-- Switching blit MSAA flushes pending work and invalidates cached render passes / pipelines; they rebuild lazily.
-- Dump routing (`dump_lin_msaa_obb/` … `dump_opt_nomsaa_noobb/`) composes the directory name from the live switch state at save time.
-- Sweep all 8 runtime configurations against one build: `.\run-tests.ps1 -All -Matrix` (Windows) or set the three env vars per run.
+- Dump routing (`dump_lin_obb/` … `dump_opt_noobb/`) composes the directory name from the live switch state at save time.
+- Sweep all 4 runtime configurations against one build: `.\run-tests.ps1 -All -Matrix` (Windows) or set the two env vars per run.
 
 ### MSRTSS (Multisampled Render to Single Sampled) — required
 
 MSRTSS via `VK_EXT_multisampled_render_to_single_sampled` is the **only** MSAA mechanism: the backend renders with N-sample rasterization into 1x attachments (the hardware loads the 1x content replicated to all samples at render-pass begin and resolves back to 1x at store). The legacy 4x sidecar path (4x color attachment + explicit fullscreen-triangle seed) has been removed.
 
 - `vg_lite_init` **fails** with a clear error message when the driver does not expose `VK_EXT_multisampled_render_to_single_sampled` (e.g. the Intel Windows driver). Run the tests on a driver that has it — e.g. lavapipe (Mesa software rasterizer): `VK_DRIVER_FILES=<path>\lvp_icd.x86_64.json` (`run-tests.ps1` auto-detects `%USERPROFILE%\tools\mesa\extracted\x64\`).
-- Verified on lavapipe: full suite passes on all 8 runtime configurations of the single build (swept via env vars). One confirm run on a real tile-based GPU is still recommended before production.
+- Verified on lavapipe: full suite passes on all 4 runtime configurations of the single build (swept via env vars). One confirm run on a real tile-based GPU is still recommended before production.
 
 
 ## Build
@@ -118,7 +130,7 @@ Requirements:
 ./build.sh run      # Build and run tests
 ```
 
-There are **no feature compile flags** — Tiling / blit-MSAA / OBB are runtime switches (see above). A single build covers the full 8-configuration matrix.
+There are **no feature compile flags** — Tiling / OBB are runtime switches (see above). A single build covers the full 4-configuration matrix (`vg_lite_blit` is fixed 1x).
 
 ### Buffer Tiling Mode
 
@@ -141,7 +153,7 @@ In OPTIMAL mode, CPU access to buffer pixels goes through staging buffers via:
 - `vg_lite_buffer_download(buf, dst)` — download
 - `vg_lite_buffer_read_ptr(buf)` — cached read-only pointer
 
-Test PNG/raw outputs are automatically routed to configuration-specific subdirectories (`dump_<lin|opt>_<msaa|nomsaa>_<obb|noobb>/`, composed from the live switch state at save time).
+Test PNG/raw outputs are automatically routed to configuration-specific subdirectories (`dump_<lin|opt>_<obb|noobb>/`, composed from the live switch state at save time).
 
 ### Shader System
 
@@ -182,9 +194,9 @@ This allows shader modifications without recompiling C code �?just rebuild sha
 | test_radialGrad | Radial gradient, 4 spread modes (PAD/REPEAT/REFLECT/FILL) | PASS (307200/307200 each) |
 | test_imgA8 | A8 source image blit | PASS |
 | test_imgA4 | A4 packed alpha mask blit (GPU-expanded to R8) | PASS |
-| test_openvg_srgba | OPENVG_sRGBA_8888 source blit (BLEND_NONE + SRC_OVER vs CPU model) | PASS |
-| test_optimal_roundtrip | landscape.raw upload (OPTIMAL) → download → byte-exact compare + png dump; download path switchable via `VGLITE_DOWNLOAD_COPY_IMAGE` macro (0=staging buffer, 1=`vkCmdCopyImage`→host-visible LINEAR staging image via `vg_lite_buffer_download_image`) | PASS (480000/480000 both paths, 8 configs) |
-| test_optimal_dump_recover | landscape.raw → OPTIMAL → raw memory dump → de-tile (linear/microtile autodetect) → byte-exact compare | PASS (480000/480000, 8 configs) |
+| test_imgSrgb | sRGB-class source blit (VG_LITE_R8G8B8_SRGB + OPENVG_s* formats; R8G8B8_SRGB case skips-with-PASS when the driver lacks VK_FORMAT_R8G8B8_SRGB images, e.g. lavapipe) | PASS |
+| test_optimal_roundtrip | landscape.raw upload (OPTIMAL) → download → byte-exact compare + png dump; download path switchable via `VGLITE_DOWNLOAD_COPY_IMAGE` macro (0=staging buffer, 1=`vkCmdCopyImage`→host-visible LINEAR staging image via `vg_lite_buffer_download_image`) | PASS (480000/480000 both paths, 4 configs) |
+| test_optimal_dump_recover | landscape.raw → OPTIMAL → raw memory dump → de-tile (linear/microtile autodetect) → byte-exact compare | PASS (480000/480000, 4 configs) |
 | test_rotate | Rotate blit (RGB565) | PASS (fixed: discard out-of-bounds UVs) |
 | test_scale | Scale blit with golden comparison | PASS |
 | test_blit_multi | Multiple blits to single target | PASS |
@@ -224,8 +236,8 @@ Optional debugging tooling for `vg_lite_draw` path rendering (tessellation outpu
    Each draw call appends a `DRAW` record with the post-transform tessellation result of one draw call (`fill`/`pattern`/`radial`/`grad` call site): vertices (`V`), triangle indices (`T`), the cover-pass oriented quad (`C`, path-bbox corners transformed by the user matrix — exactly what the shader's cover pass rasterizes), its axis-aligned envelope (`B`), and the target framebuffer size (`F`).
 
    Each blit call appends a `BLIT` record with the geometry actually rasterized, in destination pixel space (y-down, 1:1 with the framebuffer):
-   - `BLIT <seq> obb` — the 4 source corners (0,0)(w,0)(w,h)(0,h) transformed by the blit matrix (same math as `compute_blit_obb`, before NDC conversion): `V 4` + `T 2 0 3 1 1 3 2` — triangles (v0,v3,v1) and (v1,v3,v2), exactly what Vulkan rasterizes (`blit_obb.vert` feeds the 4 corners as a TRIANGLE_STRIP in order v0,v3,v1,v2; diagonal v1–v3), `C` = the same 4 corners, `B` = their AABB.
-   - `BLIT <seq> fullscreen` — the fullscreen triangle's corners mapped back from NDC to pixels: `V 3` + `T 1 0 1 2` (the real `blit.vert` triangle (-1,-1),(3,-1),(-1,3) in NDC), `C` = the 4 screen corners, `B` = the full target.
+   - `BLIT <seq> obb` — the 4 source corners (0,0)(w,0)(w,h)(0,h) transformed by the blit matrix (same math as `compute_blit_obb`, before NDC conversion): `V 4` + `T 2 0 3 1 1 3 2` — triangles (v0,v3,v1) and (v1,v3,v2), exactly what Vulkan rasterizes (`blit.vert` feeds the 4 corners as a TRIANGLE_STRIP in order v0,v3,v1,v2; diagonal v1–v3), `C` = the same 4 corners, `B` = their AABB.
+   - `BLIT <seq> fullscreen` — the fullscreen quad's corners mapped back from NDC to pixels: `V 4` + `T 2 0 3 1 1 3 2` (the `blit.vert` quad (-1,-1),(1,-1),(1,1),(-1,1) in NDC — the target bounds (0,0)(w,0)(w,h)(0,h) in pixels), `C` = the 4 screen corners, `B` = the full target.
 
    Per-record triangle count in any dump file = the first number after the `T` (e.g. `T 2 ...` = 2 triangles), so counts can be read straight from the dump without running the visualizer.
 
