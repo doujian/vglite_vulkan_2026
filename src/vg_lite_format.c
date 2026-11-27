@@ -9,7 +9,6 @@ uint32_t vg_lite_format_bpp(vg_lite_buffer_format_t format)
     case VG_LITE_RGBA8888: case VG_LITE_BGRA8888: case VG_LITE_RGBX8888:
     case VG_LITE_BGRX8888: case VG_LITE_ARGB8888: case VG_LITE_ABGR8888:
     case VG_LITE_XBGR8888: case VG_LITE_XRGB8888:
-    case OPENVG_sRGBA_8888:
         return 32;
     case VG_LITE_RGB565: case VG_LITE_BGR565:
     case VG_LITE_RGBA4444: case VG_LITE_BGRA4444:
@@ -21,6 +20,11 @@ uint32_t vg_lite_format_bpp(vg_lite_buffer_format_t format)
         return 8;
     case VG_LITE_A4:
         return 4;
+    /* VG_LITE_R8G8B8_SRGB: true 24bpp — 3 bytes/pixel [R,G,B], no alpha
+     * channel (pixels treated as opaque; Vulkan sampling of a 3-component
+     * format returns A=1.0). */
+    case VG_LITE_R8G8B8_SRGB:
+        return 24;
     default:
         return 32;
     }
@@ -30,6 +34,11 @@ uint32_t vg_lite_format_stride(vg_lite_buffer_format_t format, uint32_t width)
 {
     uint32_t bpp = vg_lite_format_bpp(format);
     uint32_t bytes_per_row = (width * bpp + 7) / 8;
+    /* 24bpp: align to 192 (= 64 * 3 bytes) so the stride is always a whole
+     * number of 3-byte texels — the OPTIMAL staging CopyBufferToImage path
+     * expresses the source row pitch as bufferRowLength texels. */
+    if (bpp == 24)
+        return ALIGN(bytes_per_row, 192);
     return ALIGN(bytes_per_row, 64);
 }
 
@@ -47,13 +56,10 @@ VkFormat vg_lite_format_to_vk(vg_lite_buffer_format_t format)
     case VG_LITE_L8:       return VK_FORMAT_R8_UNORM;
     case VG_LITE_INDEX_8:  return VK_FORMAT_R8_UNORM;
     case VG_LITE_ARGB8888: return VK_FORMAT_R8G8B8A8_UNORM;
-    /* OpenVG sRGBA_8888 is MSB-first named: word bits R=31:24,G=23:16,B=15:8,
-     * A=7:0, i.e. CPU/VGLite memory [A,B,G,R]. The GPU image stores rotated
-     * [R,G,B,A] words (vg_lite_srgb_sync_to_gpu rotates on upload) so the
-     * _SRGB hardware decode hits exactly R,G,B and alpha passes through.
-     * A view swizzle cannot be used: llvmpipe decodes BEFORE the swizzle,
-     * which would decode the VGLite alpha byte instead. */
-    case OPENVG_sRGBA_8888: return VK_FORMAT_R8G8B8A8_SRGB;
+    /* VG_LITE_R8G8B8_SRGB: maps 1:1 to a true 24bpp GPU image. The _SRGB
+     * hardware decode hits R,G,B; alpha is intentionally absent — the
+     * format is opaque (sampling returns A=1.0). */
+    case VG_LITE_R8G8B8_SRGB: return VK_FORMAT_R8G8B8_SRGB;
     case VG_LITE_ABGR8888: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
     case VG_LITE_RGBA4444: return VK_FORMAT_R4G4B4A4_UNORM_PACK16;
     case VG_LITE_BGRA4444: return VK_FORMAT_B4G4R4A4_UNORM_PACK16;

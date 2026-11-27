@@ -16,7 +16,7 @@
 | staging 行布局 | 按 4 字节对齐 padding | 完全紧凑（texel index = y*width + x），bpp<4 时 staging 更小 |
 | TILED 分配兼容性 | OPTIMAL+STORAGE 不支持直接 NOT_SUPPORT | 三级探测链：STORAGE → base OPTIMAL → LINEAR，**一次定形** |
 | 32bpp BGRA 兼容性 | 部分芯片拒绝 B8G8R8A8+STORAGE → 降级丢 compute | 同兼容类改用 R8G8B8A8 创建图像，保住 compute 路径 |
-| 影子格式（A4/sRGBA） | OPTIMAL 下 NOT_SUPPORT | 经 `vg_lite_buffer_write` 完整支持（含 shadow sync） |
+| 影子格式（A4/ARGB8888） | OPTIMAL 下 NOT_SUPPORT | 经 `vg_lite_buffer_write` 完整支持（含 shadow sync） |
 | cpu_cache 一致性 | copy 路径上传后缓存可能过期 | 复用 write 路径，上传前自动失效缓存 |
 | 代码量 | vg_lite_upload.c ~700 行（曾） | ~435 行；删除 upload.comp、别名管线、两个手写函数 |
 
@@ -98,7 +98,7 @@ static vg_lite_error_t upload_buffer_staging(...)
     /* 情况 1：映射的 LINEAR 非影子图像 → 直接逐行 memcpy 进
      * buffer->memory + vg_lite_buffer_flush。零拷贝、零 GPU 命令。 */
     if (!internal->is_optimal &&
-        format != VG_LITE_A4 && format != OPENVG_sRGBA_8888) {
+        format != VG_LITE_A4) {
         per-row memcpy(dst=memory+y*stride, src=data+y*data_stride, row_bytes);
         vg_lite_buffer_flush(buffer);
         return VG_LITE_SUCCESS;
@@ -117,7 +117,7 @@ static vg_lite_error_t upload_buffer_staging(...)
 
 write 内部已实现全部形态分派，一次复用解决四件事：
 
-1. **A4 / OPENVG_sRGBA_8888 影子格式**：memcpy 进 shadow +
+1. **A4 / ARGB8888 影子格式**：memcpy 进 shadow +
    `*_sync_to_gpu()`（位展开/字节旋转）→ 这两种格式从 NOT_SUPPORT 变为支持；
 2. **OPTIMAL 图像**：先 `free(internal->cpu_cache)` 失效过期缓存（旧 copy
    路径漏了这步，先 read_ptr 再 upload 会读到旧数据），再
@@ -199,7 +199,7 @@ void main() {
      ├─ LINEAR 非影子 → 直接 memcpy + flush
      └─ 其余 → 重排 + vg_lite_buffer_write
           ├─ A4        → shadow + expand sync
-          ├─ sRGBA     → shadow + rotate sync
+          ├─ ARGB8888     → shadow + rotate sync
           ├─ OPTIMAL   → cpu_cache 失效 + staging + CopyBufferToImage
           └─ LINEAR 影子 → shadow 写 + 立即 sync
 ```

@@ -5,7 +5,7 @@
 #include "vg_lite_util.h"
 #include "util.h"
 
-/* Test: blit with sRGB-class (OPENVG_s*) source buffer formats.
+/* Test: blit with sRGB-class source buffer formats.
  * Modeled after tests/imgIndex/imgIndex.c.
  *
  * For each sRGB source format:
@@ -15,6 +15,13 @@
  *   4. Save output PNG and check a few sampled pixels.
  * Pass criteria per case: allocate/blit/finish return VG_LITE_SUCCESS
  * and the output is not uniform (source data actually reached the target).
+ *
+ * VG_LITE_R8G8B8_SRGB special case: the format maps 1:1 to
+ * VK_FORMAT_R8G8B8_SRGB, which is OPTIONAL in Vulkan — lavapipe has no
+ * such image in any tiling. vg_lite_allocate must then FAIL explicitly
+ * (VG_LITE_NOT_SUPPORT, clear console message, no silent degradation);
+ * this test treats that as a PASS (skip-with-message). On drivers that
+ * do support it, the full blit case runs.
  */
 
 static vg_lite_buffer_t target;
@@ -26,22 +33,27 @@ typedef struct {
 } srgb_case_t;
 
 static const srgb_case_t g_cases[] = {
-    { OPENVG_sRGBA_8888,  "sRGBA_8888",  32 },
+    { VG_LITE_R8G8B8_SRGB, "R8G8B8_SRGB", 24 },
     { OPENVG_sRGBX_8888,  "sRGBX_8888",  32 },
     { OPENVG_sRGB_565,    "sRGB_565",    16 },
     { OPENVG_sRGBA_4444,  "sRGBA_4444",  16 },
 };
 #define CASE_COUNT (int)(sizeof(g_cases) / sizeof(g_cases[0]))
 
-/* Write an sRGB pixel into memory. OPENVG formats pack channels MSB-to-LSB
- * in the order given by the name, so on little-endian the memory bytes for
- * sRGBA_8888 are [a][b][g][r] and for sRGB_565 the 16-bit word is
- * (r<<11)|(g<<5)|b. Channel values are sRGB-encoded bytes (used as-is). */
+/* Write an sRGB pixel into memory. R8G8B8_SRGB is true 24bpp: packed
+ * [R,G,B] bytes, no alpha channel (opaque; the `a` argument is ignored);
+ * for sRGB_565 the 16-bit word is (r<<11)|(g<<5)|b. Channel values are
+ * sRGB-encoded bytes (used as-is). */
 static void put_pixel(uint8_t *row, uint32_t x, uint32_t bpp,
                       uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 {
-    if (bpp == 32) {
-        uint32_t pixel = (r << 24) | (g << 16) | (b << 8) | a; /* sRGBA_8888, X treated as a=255 */
+    (void)a; /* 24bpp R8G8B8_SRGB has no alpha channel — opaque */
+    if (bpp == 24) {
+        row[x * 3 + 0] = (uint8_t)r; /* R */
+        row[x * 3 + 1] = (uint8_t)g; /* G */
+        row[x * 3 + 2] = (uint8_t)b; /* B */
+    } else if (bpp == 32) {
+        uint32_t pixel = r | (g << 8) | (b << 16) | (a << 24); /* sRGBX_8888 [R,G,B,A] bytes */
         memcpy(row + x * 4, &pixel, 4);
     } else {
         uint16_t pixel = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
@@ -77,6 +89,16 @@ static int run_case(const srgb_case_t *tc, vg_lite_matrix_t *matrix)
     src.height = 256;
     error = vg_lite_allocate(&src);
     if (error != VG_LITE_SUCCESS) {
+        if (tc->format == VG_LITE_R8G8B8_SRGB && error == VG_LITE_NOT_SUPPORT) {
+            /* Driver has no VK_FORMAT_R8G8B8_SRGB images for the requested
+             * tiling (e.g. lavapipe): the explicit no-fallback allocation
+             * failure is the CORRECT behavior — count as pass (skip). */
+            printf("[%s] driver lacks VK_FORMAT_R8G8B8_SRGB images; "
+                   "vg_lite_allocate correctly failed with VG_LITE_NOT_SUPPORT "
+                   "(explicit failure, no degradation) - case skipped, PASS\n",
+                   tc->name);
+            return 0;
+        }
         printf("[%s] vg_lite_allocate failed: %d\n", tc->name, error);
         return 1;
     }

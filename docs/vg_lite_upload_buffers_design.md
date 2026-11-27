@@ -130,7 +130,7 @@ vg_lite_upload_buffers(bufs, datas, strides, count)
 │    ├─ vg_lite_vulkan_submit_command(1)      ← 整批唯一一次 GPU 等待
 │    └─ 清理：desc sets / views / staging / items
 │
-└─ delegate 标签  LINEAR 影子格式（A4 / OPENVG_sRGBA_8888）项：
+└─ delegate 标签  LINEAR 影子格式（A4 / ARGB8888）项：
      逐项 upload_buffer_staging（内部走 vg_lite_buffer_write 的 shadow sync）
 ```
 
@@ -269,7 +269,7 @@ submit 返回后（fence 已等）：按 `n_compute` 槽位循环 `vkFreeDescrip
 
 ### 7.3 委托出去的部分
 
-LINEAR 影子格式（A4 / OPENVG_sRGBA_8888）不进 GPU 阶段——它们的 CPU 布局与 GPU 位模式有变换（pack/rotate/sRGB），统一在 `delegate:` 标签处逐项走 `upload_buffer_staging` → `vg_lite_buffer_write`（shadow sync 路径）。这保证影子语义只有一份实现。
+LINEAR 影子格式（A4 / ARGB8888）不进 GPU 阶段——它们的 CPU 布局与 GPU 位模式有变换（pack/rotate/sRGB），统一在 `delegate:` 标签处逐项走 `upload_buffer_staging` → `vg_lite_buffer_write`（shadow sync 路径）。这保证影子语义只有一份实现。
 
 ---
 
@@ -277,7 +277,7 @@ LINEAR 影子格式（A4 / OPENVG_sRGBA_8888）不进 GPU 阶段——它们的 
 
 1. **`&d` 塞给 `data[3]` 参数**：降级循环最初把单个元素地址传给期望 `vg_lite_uint8_t* [3]` 的参数，`data[1]/data[2]` 越界读（gcc stringop-overflow 警告抓到的）。修法：`seq_upload_one` 显式组装 `{data,NULL,NULL}`。教训：C 数组参数不做边界检查，指针形状要人肉保证。
 2. **资源 FIFO 序号错配**：最初用 `vi--`/`vi++` 现场回退槽位，但项降级发生在资源 pass 中途时，后续项的槽位与已写 descriptor 的槽位对不上。修法：`res_idx` 字段显式记录"项 → 槽"，降级项不占槽。
-3. **降级循环漏影子格式**：早期版本降级只重放 OPTIMAL 项，LINEAR A4/sRGBA 项被跳过。修法：所有降级路径统一走 `seq_upload_one`（其内部是全形状的单次 API）。
+3. **降级循环漏影子格式**：早期版本降级只重放 OPTIMAL 项，LINEAR A4/ARGB8888 项被跳过。修法：所有降级路径统一走 `seq_upload_one`（其内部是全形状的单次 API）。
 4. **管线局部变量预初始化**：`VkPipeline pipeline = g_vk_ctx.upload_tiled_pipeline;` 必须从 context 初始化——未初始化的垃圾值会骗过 `get_upload_tiled_pipeline` 的 `*pipeline != NULL` 缓存检查，导致 desc_layout 为 NULL 后崩在驱动里（历史 bug，批量实现延续防御写法）。
 5. **`bufs` 必须是指针数组**：调用方要 `vg_lite_buffer_t *buf_ptrs[N]; buf_ptrs[i] = &bufs[i];`——直接把 `vg_lite_buffer_t bufs[N]` 数组当 `bufs` 传是类型错误（`vg_lite_buffer_t**` vs `vg_lite_buffer_t (*)[N]` 语义差异），测试初期踩过。
 

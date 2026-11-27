@@ -134,6 +134,10 @@ uint32_t pack_pixel(vg_lite_buffer_format_t format, uint32_t r, uint32_t g, uint
     case VG_LITE_ABGR8888:
         /* ABGR8888 → VK_FORMAT_A8B8G8R8_PACK32: mem [A,B,G,R] */
         return a | (b << 8) | (g << 16) | (r << 24);
+    case VG_LITE_R8G8B8_SRGB:
+        /* True 24bpp: packed [R,G,B] bytes, no alpha (opaque). Only the
+         * low 24 bits are meaningful; 24bpp writers store 3 bytes. */
+        return r | (g << 8) | (b << 16);
     case VG_LITE_RGBA5551:
     case VG_LITE_BGRA5551:
         /* Both map to VK_FORMAT_A1R5G5B5 physical layout:
@@ -203,8 +207,11 @@ static const fmt_desc_t FMT_TABLE[] = {
     { VG_LITE_BGRX8888,    4, MODE_RGBA,       {16, 8},    { 8, 8},    { 0, 8},    { 0, 0} },
     { VG_LITE_RGBX8888,    4, MODE_RGBA,       { 0, 8},    { 8, 8},    {16, 8},    { 0, 0} },
     { VG_LITE_RGBA8888,    4, MODE_RGBA,       { 0, 8},    { 8, 8},    {16, 8},    {24, 8} },
-    /* OpenVG MSB-first naming: R=31:24 G=23:16 B=15:8 A=7:0 (same word as ABGR8888) */
-    { OPENVG_sRGBA_8888,   4, MODE_RGBA,       {24, 8},    {16, 8},    { 8, 8},    { 0, 8} },
+    /* VG_LITE_R8G8B8_SRGB: true 24bpp — memory keeps packed [R,G,B]
+     * bytes; sampling applies sRGB->linear decode. No alpha channel:
+     * a.bits == 0 -> read back as opaque 0xFF (matches Vulkan sampling
+     * of a 3-component format, A=1.0). */
+    { VG_LITE_R8G8B8_SRGB,   3, MODE_RGBA,       { 0, 8},    { 8, 8},    {16, 8},    { 0, 0} },
     { VG_LITE_A8,          1, MODE_A_REPLICATE, {0, 0},    { 0, 0},    { 0, 0},    { 0, 0} },
 { VG_LITE_A4,          1, MODE_A_REPLICATE, {0, 0},    { 0, 0},    { 0, 0},    { 0, 0} }, /* packed nibbles, special-cased in read_pixel_ptr */
     { VG_LITE_INDEX_8,     1, MODE_RAW_INDEX,  { 0, 0},    { 0, 0},    { 0, 0},    { 0, 0} },
@@ -267,6 +274,8 @@ static uint32_t read_pixel_ptr(vg_lite_buffer_t *buffer, const void *base, int x
     uint32_t p;
     if (fmt->bytes == 1)      p = ptr[off];
     else if (fmt->bytes == 2) p = *(uint16_t*)(ptr + off);
+    else if (fmt->bytes == 3) p = (uint32_t)ptr[off] | ((uint32_t)ptr[off+1] << 8) |
+                                       ((uint32_t)ptr[off+2] << 16); /* 24bpp [R,G,B] */
     else                      p = *(uint32_t*)(ptr + off);
 
     const chan_t *ch[4] = { &fmt->r, &fmt->g, &fmt->b, &fmt->a };
@@ -349,7 +358,7 @@ static void srgb_decode_init(void)
  * decoded prior to the (bi)linear weights being applied. Alpha untouched. */
 static void srgb_decode_texel(vg_lite_buffer_t *src, int *r, int *g, int *b)
 {
-    if (src->format != OPENVG_sRGBA_8888) return;
+    if (src->format != VG_LITE_R8G8B8_SRGB) return;
     srgb_decode_init();
     *r = srgb_decode_8[*r];
     *g = srgb_decode_8[*g];
@@ -802,6 +811,7 @@ static void *gen_checker(vg_lite_buffer_format_t format, uint32_t width, uint32_
     uint32_t *pdata32;
     uint16_t *pdata16;
     uint8_t  *pdata8;
+    uint8_t  *pdata3;
     void     *pdata;
     uint32_t pixel[2];
     int x, y, idx;
@@ -819,6 +829,7 @@ static void *gen_checker(vg_lite_buffer_format_t format, uint32_t width, uint32_
     pdata32 = (uint32_t *)pdata;
     pdata16 = (uint16_t *)pdata;
     pdata8  = (uint8_t  *)pdata;
+    pdata3  = (uint8_t  *)pdata;
 
     pixel[0] = pack_pixel(format, color0[0], color0[1], color0[2], color0[3]);
     pixel[1] = pack_pixel(format, color1[0], color1[1], color1[2], color1[3]);
@@ -828,6 +839,9 @@ static void *gen_checker(vg_lite_buffer_format_t format, uint32_t width, uint32_
             idx = ((x / checker) + (y / checker)) % 2;
             switch (bpp) {
             case 32: *pdata32++ = pixel[idx];            break;
+            case 24: *pdata3++ = (uint8_t)pixel[idx];         /* R */
+                     *pdata3++ = (uint8_t)(pixel[idx] >> 8);  /* G */
+                     *pdata3++ = (uint8_t)(pixel[idx] >> 16); break; /* B */
             case 16: *pdata16++ = (uint16_t)pixel[idx];  break;
             case 8:  *pdata8++  = (uint8_t)pixel[idx];   break;
             default: break;
@@ -847,13 +861,15 @@ static void *gen_gradient(vg_lite_buffer_format_t format, uint32_t width, uint32
     uint32_t *pdata32;
     uint16_t *pdata16;
     uint8_t  *pdata8;
-    void     *pdata;
+    uint8_t  *pdata3;
+    void *pdata;
     int bpp = vg_lite_format_bpp(format);
 
     pdata = malloc((size_t)(bpp / 8) * width * height);
     pdata32 = (uint32_t *)pdata;
     pdata16 = (uint16_t *)pdata;
     pdata8  = (uint8_t  *)pdata;
+    pdata3  = (uint8_t  *)pdata;
 
     orient = (int)Random_r(0, 1);
 
@@ -881,6 +897,9 @@ static void *gen_gradient(vg_lite_buffer_format_t format, uint32_t width, uint32
             pixel = pack_pixel(format, color[0], color[1], color[2], color[3]);
             switch (bpp) {
             case 32: *pdata32++ = pixel;                   break;
+            case 24: *pdata3++ = (uint8_t)pixel;           /* R */
+                     *pdata3++ = (uint8_t)(pixel >> 8);    /* G */
+                     *pdata3++ = (uint8_t)(pixel >> 16);   break; /* B */
             case 16: *pdata16++ = (uint16_t)pixel;         break;
             case 8:  *pdata8++  = (uint8_t)pixel;          break;
             default: break;
@@ -895,6 +914,7 @@ static void *gen_solid(vg_lite_buffer_format_t format, uint32_t width, uint32_t 
     uint32_t r, g, b, a, pixel;
     void *data;
     uint8_t  *pdata8;
+    uint8_t  *pdata3;
     uint32_t *pdata32;
     uint16_t *pdata16;
     uint32_t bpp = vg_lite_format_bpp(format);
@@ -907,6 +927,7 @@ static void *gen_solid(vg_lite_buffer_format_t format, uint32_t width, uint32_t 
 
     data = malloc((size_t)width * height * bpp / 8);
     pdata8  = (uint8_t  *)data;
+    pdata3  = (uint8_t  *)data;
     pdata32 = (uint32_t *)data;
     pdata16 = (uint16_t *)data;
 
@@ -915,6 +936,9 @@ static void *gen_solid(vg_lite_buffer_format_t format, uint32_t width, uint32_t 
         for (j = 0; j < (int)width; j++) {
             switch (bpp) {
             case 32: *pdata32++ = pixel;                   break;
+            case 24: *pdata3++ = (uint8_t)pixel;           /* R */
+                     *pdata3++ = (uint8_t)(pixel >> 8);    /* G */
+                     *pdata3++ = (uint8_t)(pixel >> 16);   break; /* B */
             case 16: *pdata16++ = (uint16_t)pixel;         break;
             case 8:  *pdata8++  = (uint8_t)pixel;          break;
             default: break;

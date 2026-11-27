@@ -19,7 +19,7 @@
  *   mapped LINEAR non-shadow images get a direct per-row memcpy into
  *   buffer->memory; all other cases repack the user rows into the
  *   buffer->stride layout and delegate to vg_lite_buffer_write() (A4 /
- *   OPENVG_sRGBA_8888 shadow sync, cpu_cache invalidation, and staging +
+ *   ARGB8888 shadow sync, cpu_cache invalidation, staging +
  *   vkCmdCopyBufferToImage for OPTIMAL images via upload_staging).
  *
  * Unsupported: multi-plane YUV formats (data[1]/data[2]) on all paths.
@@ -28,6 +28,7 @@
 #include "vg_lite.h"
 #include "vg_lite_vulkan.h"
 #include "vg_lite_format.h"
+#include "vg_lite_batch.h"
 #include "shader_loader.h"
 #include <stdlib.h>
 #include <string.h>
@@ -184,8 +185,7 @@ static vg_lite_error_t upload_buffer_staging(vg_lite_buffer_t *buffer,
     /* Mapped LINEAR image (non-shadow): rows land directly in
      * buffer->memory; no staging buffer, no command submission. */
     if (!internal->is_optimal &&
-        buffer->format != VG_LITE_A4 &&
-        buffer->format != OPENVG_sRGBA_8888) {
+        buffer->format != VG_LITE_A4) {
         if (!buffer->memory)
             return VG_LITE_OUT_OF_MEMORY;
         for (uint32_t y = 0; y < h; y++)
@@ -198,7 +198,7 @@ static vg_lite_error_t upload_buffer_staging(vg_lite_buffer_t *buffer,
     /* Everything else (OPTIMAL images, shadow-transform formats): repack
      * the user rows into the buffer->stride layout that
      * vg_lite_buffer_write expects, then let it do the heavy lifting
-     * (A4/sRGBA shadow sync, cpu_cache invalidation, staging +
+     * (A4/ARGB8888 shadow sync, cpu_cache invalidation, staging +
      * CopyBufferToImage for OPTIMAL, direct write for LINEAR shadows). */
     size_t total = (size_t)buffer->stride * h;
     uint8_t *packed = (uint8_t *)malloc(total);
@@ -402,6 +402,11 @@ vg_lite_error_t vg_lite_upload_buffer(vg_lite_buffer_t *buffer,
     if (!internal || !buffer->width || !buffer->height)
         return VG_LITE_INVALID_ARGUMENT;
 
+    /* The upload overwrites this buffer's image content - any queued op
+     * that references it (blit source/target, draw target/LUT) must be
+     * emitted first to preserve API-order semantics. */
+    vg_lite_batch_drain_if_referenced(buffer);
+
     /* Multi-plane YUV is not supported on any path. */
     if (data[1] || data[2])
         return VG_LITE_NOT_SUPPORT;
@@ -504,6 +509,9 @@ vg_lite_error_t vg_lite_upload_buffers(vg_lite_buffer_t **bufs,
         batch_item_t *it = &items[i];
         it->buf = b;
         it->data = datas[i];
+        /* Overwriting this buffer's image content - flush any queued op
+         * referencing it first (API-order semantics). */
+        vg_lite_batch_drain_if_referenced(b);
         uint32_t bpp_bits = vg_lite_format_bpp(b->format);
         it->row_bytes = ((uint32_t)b->width * bpp_bits + 7) / 8;
         it->data_stride = strides[i] ? strides[i] : it->row_bytes;
@@ -568,7 +576,7 @@ plan_done:
         batch_item_t *it = &items[i];
         buffer_internal_t *in = (buffer_internal_t *)it->buf->handle;
         if (!in->is_optimal) {
-            if (it->buf->format == VG_LITE_A4 || it->buf->format == OPENVG_sRGBA_8888 ||
+            if (it->buf->format == VG_LITE_A4 ||
                 it->buf->format == VG_LITE_ARGB8888)
                 continue; /* delegated after the GPU phase */
             if (!it->buf->memory) { err = VG_LITE_OUT_OF_MEMORY; break; }
@@ -817,8 +825,7 @@ delegate:
         vg_lite_buffer_t *b = bufs[i];
         buffer_internal_t *in = (buffer_internal_t *)b->handle;
         if (b->format == VG_LITE_ARGB8888 ||
-            (!in->is_optimal &&
-             (b->format == VG_LITE_A4 || b->format == OPENVG_sRGBA_8888))) {
+            (!in->is_optimal && b->format == VG_LITE_A4)) {
             uint32_t bpp_bits = vg_lite_format_bpp(b->format);
             uint32_t row_bytes = ((uint32_t)b->width * bpp_bits + 7) / 8;
             uint32_t data_stride = strides[i] ? strides[i] : row_bytes;
