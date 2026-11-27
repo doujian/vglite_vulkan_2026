@@ -14,16 +14,15 @@
 
 /* Configuration-specific dump directory name.
  * Composed at RUNTIME from the current feature switches (the former
- * compile-time axes), encoding all 3 axes: tiling + MSAA + OBB.
- * Examples: "dump_lin_msaa_obb", "dump_opt_nomsaa_noobb".
+ * compile-time axes), encoding both remaining axes: tiling + OBB.
+ * Examples: "dump_lin_obb", "dump_opt_noobb".
  * The name reflects the switch state at save time, so one build sweeping
  * the runtime configurations still routes outputs into distinct dirs. */
 static const char *dump_subdir(void)
 {
     static char name[64];
-    snprintf(name, sizeof(name), "dump_%s_%s_%s",
+    snprintf(name, sizeof(name), "dump_%s_%s",
              (vg_lite_get_target_tiling() == VG_LITE_TILED) ? "opt" : "lin",
-             vg_lite_get_blit_msaa() ? "msaa" : "nomsaa",
              vg_lite_get_blit_obb_mode() ? "obb" : "noobb");
     return name;
 }
@@ -120,6 +119,9 @@ int vg_lite_save_png(const char *name, vg_lite_buffer_t *buffer)
     case VG_LITE_RGB565: case VG_LITE_BGR565:
     case VG_LITE_RGBA4444: case VG_LITE_BGRA4444: bpp = 16; channels = 3; break;
     case VG_LITE_A8: case VG_LITE_L8: bpp = 8; channels = 1; break;
+    /* VG_LITE_R8G8B8_SRGB: true 24bpp packed [R,G,B] (opaque; stored
+     * sRGB-encoded, dumped as-is without decode). */
+    case VG_LITE_R8G8B8_SRGB: bpp = 24; channels = 3; break;
     case VG_LITE_RGBA5551: case VG_LITE_BGRA5551:
     case VG_LITE_ARGB1555: case VG_LITE_ABGR1555: bpp = 16; channels = 3; break;
     default: break;
@@ -172,6 +174,13 @@ int vg_lite_save_png(const char *name, vg_lite_buffer_t *buffer)
                     rgba[di+2] = src[si+2];
                     rgba[di+3] = src[si+3];
                 }
+            } else if (bpp == 24) {
+                /* R8G8B8_SRGB: packed 3-byte [R,G,B], alpha forced opaque */
+                si += x * 3;
+                rgba[di+0] = src[si+0];
+                rgba[di+1] = src[si+1];
+                rgba[di+2] = src[si+2];
+                rgba[di+3] = 0xFF;
             } else if (bpp == 16) {
                 si += x * 2;
                 uint16_t p = *(uint16_t*)(src + si);

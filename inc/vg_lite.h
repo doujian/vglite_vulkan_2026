@@ -278,7 +278,6 @@ typedef unsigned int        vg_lite_color_t;
 
         /* RGB{A,X} channel ordering */
         OPENVG_sRGBX_8888                               =  0,
-        OPENVG_sRGBA_8888                               =  1,
         OPENVG_sRGBA_8888_PRE                           =  2,
         OPENVG_sRGB_565                                 =  3,
         OPENVG_sRGBA_5551                               =  4,
@@ -398,6 +397,7 @@ typedef unsigned int        vg_lite_color_t;
         VG_LITE_RGBA5658_PLANAR                 = 48 | (1 << 10),
         VG_LITE_NV24                            = 49 | (1 << 10),
         VG_LITE_NV24_TILED                      = 50 | (1 << 10),
+        VG_LITE_R8G8B8_SRGB                     = 51 | (1 << 10),  /*! 24bpp [R,G,B], maps 1:1 to VK_FORMAT_R8G8B8_SRGB (hardware sRGB decode on sample, alpha opaque). Source-only. */
 
         VG_LITE_INDEX_1 = 0 | (1 << 11),  /*! Indexed format. */
         VG_LITE_INDEX_2 = 1 | (1 << 11),
@@ -1073,18 +1073,6 @@ typedef unsigned int        vg_lite_color_t;
      * time via the VGLITE_MSAA_SAMPLES=2|4 environment variable.
      * Returns VG_LITE_NOT_SUPPORT when the device rejects the request. */
     vg_lite_error_t vg_lite_set_msaa_samples(int samples);
-
-    /* Set the blit-path MSAA switch (replaces the former VGLITE_BLIT_MSAA
-     * compile-time macro). 1 = MSRTSS render passes + native-msaa blit
-     * pipelines (default), 0 = plain 1x render passes + no-msaa pipelines.
-     * Only vg_lite_blit is affected; vg_lite_draw always renders MSRTSS.
-     * Flushes pending work and invalidates render-pass / pipeline caches;
-     * they rebuild lazily in the new mode. Initial value configurable at
-     * init time via the VGLITE_BLIT_MSAA=0|1 environment variable. */
-    vg_lite_error_t vg_lite_set_blit_msaa(vg_lite_uint32_t enable);
-
-    /* Get the blit-path MSAA switch (1 or 0). */
-    vg_lite_uint32_t vg_lite_get_blit_msaa(void);
 
     /* Set the default target-buffer tiling (replaces the former
      * VGLITE_TARGET_OPTIMAL compile-time macro). 1 = buffers allocated with

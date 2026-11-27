@@ -6,20 +6,17 @@
 #   .\run-tests.ps1 tiger -KeepGoing      # don't stop on first failure
 #   .\run-tests.ps1 tiger -Full           # show full output (default: last 20 lines)
 #   .\run-tests.ps1 -All                  # run ALL tests (default runtime config)
-#   .\run-tests.ps1 -All -Config opt_nomsaa_obb        # run all tests with one runtime config
-#   .\run-tests.ps1 -All -Matrix                        # sweep ALL 8 runtime configs (single build)
-#   .\run-tests.ps1 tiger,clock -Matrix                 # sweep 8 configs for selected tests
+#   .\run-tests.ps1 -All -Config opt_obb             # run all tests with one runtime config
+#   .\run-tests.ps1 -All -Matrix                        # sweep ALL 4 runtime configs (single build)
+#   .\run-tests.ps1 tiger,clock -Matrix                 # sweep 4 configs for selected tests
 #
 # Runtime configurations (former compile-time matrix, now env vars read at
-# vg_lite_init — one build covers all 8):
-#   lin_msaa_obb      VGLITE_TARGET_OPTIMAL=0 VGLITE_BLIT_MSAA=1 VGLITE_BLIT_OBB=1   (default)
-#   lin_msaa_noobb    0 1 0
-#   lin_nomsaa_obb    0 0 1
-#   lin_nomsaa_noobb  0 0 0
-#   opt_msaa_obb      1 1 1
-#   opt_msaa_noobb    1 1 0
-#   opt_nomsaa_obb    1 0 1
-#   opt_nomsaa_noobb  1 0 0
+# vg_lite_init — one build covers all 4; vg_lite_blit is fixed 1x, the
+# blit-MSAA axis was removed):
+#   lin_obb      VGLITE_TARGET_OPTIMAL=0 VGLITE_BLIT_OBB=1   (default)
+#   lin_noobb    0 0
+#   opt_obb      1 1
+#   opt_noobb    1 0
 # PNG/raw dumps route into dump_<config>/ automatically.
 #
 # Not part of the repository - dev-only convenience script.
@@ -32,9 +29,7 @@ param(
     [switch]$KeepGoing,
     [switch]$Full,
 
-    [ValidateSet('', 'lin_msaa_obb', 'lin_msaa_noobb', 'lin_nomsaa_obb',
-                      'lin_nomsaa_noobb', 'opt_msaa_obb', 'opt_msaa_noobb',
-                      'opt_nomsaa_obb', 'opt_nomsaa_noobb')]
+    [ValidateSet('', 'lin_obb', 'lin_noobb', 'opt_obb', 'opt_noobb')]
     [string]$Config = '',
 
     [switch]$Matrix
@@ -42,24 +37,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# --- Runtime configuration table: name -> env triple (optimal, msaa, obb) ---
+# --- Runtime configuration table: name -> env pair (optimal, obb) ---
 $ConfigTable = [ordered]@{
-    'lin_msaa_obb'      = @(0, 1, 1)
-    'lin_msaa_noobb'    = @(0, 1, 0)
-    'lin_nomsaa_obb'    = @(0, 0, 1)
-    'lin_nomsaa_noobb'  = @(0, 0, 0)
-    'opt_msaa_obb'      = @(1, 1, 1)
-    'opt_msaa_noobb'    = @(1, 1, 0)
-    'opt_nomsaa_obb'    = @(1, 0, 1)
-    'opt_nomsaa_noobb'  = @(1, 0, 0)
+    'lin_obb'      = @(0, 1)
+    'lin_noobb'    = @(0, 0)
+    'opt_obb'      = @(1, 1)
+    'opt_noobb'    = @(1, 0)
 }
 
 function Set-RunConfig([string]$name) {
     $c = $ConfigTable[$name]
     if ($null -eq $c) { return }
     $env:VGLITE_TARGET_OPTIMAL = "$($c[0])"
-    $env:VGLITE_BLIT_MSAA      = "$($c[1])"
-    $env:VGLITE_BLIT_OBB       = "$($c[2])"
+    $env:VGLITE_BLIT_OBB       = "$($c[1])"
 }
 
 # --- Paths ---
@@ -119,8 +109,8 @@ if ($All -or $Tests.Count -gt 0) {
     Write-Host "Usage:" -ForegroundColor Cyan
     Write-Host "  .\run-tests.ps1 <name>[,<name>...]"
     Write-Host "  .\run-tests.ps1 -All"
-    Write-Host "  .\run-tests.ps1 -All -Config <lin|opt>_<msaa|nomsaa>_<obb|noobb>"
-    Write-Host "  .\run-tests.ps1 -All -Matrix   # sweep all 8 runtime configs"
+    Write-Host "  .\run-tests.ps1 -All -Config <lin|opt>_<obb|noobb>"
+    Write-Host "  .\run-tests.ps1 -All -Matrix   # sweep all 4 runtime configs"
     Write-Host "  .\run-tests.ps1 tiger -KeepGoing -Full"
     exit 0
 }

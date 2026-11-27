@@ -7,15 +7,16 @@
  * Override any macro with -D on the compile command line, e.g.:
  *   cmake -DCMAKE_C_FLAGS="-DVGLITE_BLIT_PERF=0" ...
  *
- * NOTE: the former feature axes VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_MSAA /
- * VGLITE_BLIT_OBB are NO LONGER compile-time macros. They are runtime
- * switches now (single build covers all combinations):
- *   - initial value:   env VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_MSAA /
- *                      VGLITE_BLIT_OBB (0|1), read at vg_lite_init
- *   - runtime switch:  vg_lite_set_target_tiling() / vg_lite_set_blit_msaa()
- *                      / vg_lite_set_blit_obb_mode()
- *   - query:           vg_lite_get_target_tiling() / vg_lite_get_blit_msaa()
- *                      / vg_lite_get_blit_obb_mode()
+ * NOTE: the former feature axes VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_OBB
+ * are NO LONGER compile-time macros. They are runtime switches now
+ * (single build covers all combinations; vg_lite_blit is fixed 1x — the
+ * blit-MSAA axis was removed):
+ *   - initial value:   env VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_OBB
+ *                      (0|1), read at vg_lite_init
+ *   - runtime switch:  vg_lite_set_target_tiling() /
+ *                      vg_lite_set_blit_obb_mode()
+ *   - query:           vg_lite_get_target_tiling() /
+ *                      vg_lite_get_blit_obb_mode()
  */
 
 /* =========================================================================

@@ -12,11 +12,12 @@ else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter -fPIC)
 endif()
 
-# NOTE: the former feature axes VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_MSAA /
-# VGLITE_BLIT_OBB are no longer CMake options — one build covers all 8
-# configurations. They are runtime switches now (env vars of the same names
-# for the initial value at vg_lite_init, public APIs for in-test switching):
-#   vg_lite_set_target_tiling() / vg_lite_set_blit_msaa() / vg_lite_set_blit_obb_mode()
+# NOTE: the former feature axes VGLITE_TARGET_OPTIMAL / VGLITE_BLIT_OBB
+# are no longer CMake options — one build covers all 4 configurations.
+# They are runtime switches now (env vars of the same names for the
+# initial value at vg_lite_init, public APIs for in-test switching):
+#   vg_lite_set_target_tiling() / vg_lite_set_blit_obb_mode()
+# (The blit-MSAA axis was removed: vg_lite_blit is fixed 1x.)
 
 # Vulkan headers: prefer vendored copy, fallback to find_package(Vulkan)
 # volk handles runtime function loading via dlopen/LoadLibrary,
