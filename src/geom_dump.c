@@ -215,7 +215,7 @@ void geom_dump_blit(const float corners_px[8],
     fprintf(f, "F %d %d\n", dst_w, dst_h);
 
     if (use_obb) {
-        /* Exactly what Vulkan rasterizes: blit_obb.vert emits the 4 corners
+        /* Exactly what Vulkan rasterizes: blit.vert emits the 4 corners
          * (v0=src(0,0) v1=src(w,0) v2=src(w,h) v3=src(0,h)) as a
          * TRIANGLE_STRIP in order v0,v3,v1,v2, which produces the two
          * triangles (v0,v3,v1) and (v1,v3,v2) - diagonal v1-v3. */
@@ -224,12 +224,15 @@ void geom_dump_blit(const float corners_px[8],
                 corners_px[4], corners_px[5], corners_px[6], corners_px[7]);
         fprintf(f, "T 2 0 3 1 1 3 2\n");
     } else {
-        /* Fullscreen triangle: the 3 mapped pixel-space corners. */
-        fprintf(f, "V 3 %.4f %.4f %.4f %.4f %.4f %.4f\n",
+        /* Fullscreen quad: the 4 mapped pixel-space corners (the same
+         * TRIANGLE_STRIP layout as the OBB path — the corners are the
+         * target bounds (0,0),(w,0),(w,h),(0,h)). */
+        fprintf(f, "V 4 %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
                 corners_px[0], corners_px[1],
                 corners_px[2], corners_px[3],
-                corners_px[4], corners_px[5]);
-        fprintf(f, "T 1 0 1 2\n");
+                corners_px[4], corners_px[5],
+                corners_px[6], corners_px[7]);
+        fprintf(f, "T 2 0 3 1 1 3 2\n");
     }
 
     fprintf(f, "C %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",

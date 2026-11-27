@@ -27,10 +27,9 @@
  *   BLIT <seq> obb|fullscreen           (blit rasterization mode)
  *   F <dst_width> <dst_height>
  *   V 4 x0 y0 ... x3 y3                 (obb: the 4 transformed source
- *       corners in pixel space; or V 3 with the fullscreen-triangle pixel
- *       corners)
- *   T 2 0 1 2 2 1 3                     (obb quad as two triangles;
- *       or T 1 0 1 2 for the fullscreen triangle)
+ *       corners in pixel space; fullscreen: the 4 target-bound corners)
+ *   T 2 0 3 1 1 3 2                     (both: the 4-vertex TRIANGLE_STRIP
+ *       quad as two triangles (v0,v3,v1) + (v1,v3,v2))
  *   C cx0 cy0 ... cx3 cy3               (obb: same 4 transformed corners;
  *       fullscreen: the 4 screen corners (0,0)(w,0)(w,h)(0,h))
  *   B <min_x> <min_y> <max_x> <max_y>   (axis-aligned envelope of C)
@@ -67,9 +66,9 @@ int geom_dump_active(void);
  *   use_obb != 0  -> the 4 source corners (0,0)(w,0)(w,h)(0,h) transformed
  *                    by the blit matrix (same math as compute_blit_obb,
  *                    before the NDC conversion). Emitted as V 4 / T 2 / C.
- *   use_obb == 0  -> the fullscreen-triangle corners mapped back from NDC
- *                    ((-1,-1)(3,-1)(3,3)) to pixels; only the first 3 are
- *                    used (V 3 / T 1). C becomes the 4 screen corners.
+ *   use_obb == 0  -> the fullscreen quad corners mapped back from NDC
+ *                    ((-1,-1)(1,-1)(1,1)(-1,1)) to pixels — the target
+ *                    bounds (0,0)(w,0)(w,h)(0,h). Emitted as V 4 / T 2.
  * dst_w/dst_h are the target dimensions (F line and fullscreen C corners).
  * entry_name overrides the mode tag ("obb"/"fullscreen") in the header. */
 void geom_dump_blit(const float corners_px[8],
