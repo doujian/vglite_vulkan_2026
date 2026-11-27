@@ -1,6 +1,7 @@
 #include "vg_lite_vulkan.h"
 #include "shader_loader.h"
 #include "vg_lite_format.h"
+#include "vg_lite_batch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,11 +14,6 @@ vk_context_t g_vk_ctx = {0};
  * vg_lite_vulkan_set_msaa_samples(), which invalidates all dependent
  * cached objects first. */
 VkSampleCountFlagBits g_msaa_samples = VK_SAMPLE_COUNT_4_BIT;
-
-/* Runtime blit-path MSAA switch (former VGLITE_BLIT_MSAA compile macro).
- * 1 = MSRTSS RP + native-msaa pipelines for blit, 0 = plain 1x RP +
- * no-msaa pipelines. See vg_lite_vulkan.h for details. */
-int g_blit_msaa = 1;
 
 /* Live-buffer registry (weak references; buffers unregister in vg_lite_free) */
 #define MAX_MSAA_REGISTRY 512
@@ -68,6 +64,10 @@ static void destroy_buffer_msaa_objects(buffer_internal_t *internal)
  * toggle; everything rebuilds lazily in the new mode. */
 static void invalidate_all_msaa_state(void)
 {
+    /* 0. Emit any queued deferred ops first — they captured pipeline
+     *    handles at enqueue time that step 4 destroys below. */
+    vg_lite_batch_flush();
+
     /* 1. Flush any in-flight rendering (ends RP, resolves dirty MSAA) and
      *    wait for the GPU so pending framebuffers/render passes are
      *    destroyed and no command references the objects we free below. */
@@ -127,24 +127,6 @@ void vg_lite_vulkan_set_msaa_samples(int samples)
 
     g_msaa_samples = sc;
     fprintf(stderr, "[msaa] switched to %dx MSAA\n", samples);
-}
-
-void vg_lite_vulkan_set_blit_msaa(int enable)
-{
-    int val = enable ? 1 : 0;
-    if (!g_vk_ctx.device) {
-        /* pre-init: just record the value; blit reads it lazily */
-        g_blit_msaa = val;
-        return;
-    }
-    if (val == g_blit_msaa) return;
-
-    /* Pipelines/render passes embed the choice (native-msaa vs no-msaa);
-     * flush + invalidate so everything rebuilds lazily in the new mode. */
-    invalidate_all_msaa_state();
-    g_blit_msaa = val;
-    fprintf(stderr, "[msaa] blit path switched to %s\n",
-            val ? "MSRTSS MSAA" : "no-MSAA");
 }
 
 int vg_lite_vulkan_msrtss_enabled(void)
@@ -1402,7 +1384,11 @@ static VkPipeline create_blit_pipeline_internal(VkFormat format, int blend_group
     };
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    /* blit.vert (OBB quad) is the vertex shader for BOTH pipeline families:
+     * the fullscreen family feeds an axis-aligned quad covering the whole
+     * target via the push-constant corners; blit_native_fs.frag discards
+     * fragments whose source UV falls outside [0,1]. */
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.lineWidth = 1.0f; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -1555,19 +1541,19 @@ VkPipeline vg_lite_vulkan_get_pipeline_native_msaa(VkFormat format, int blend_gr
     return pipeline;
 }
 
-/* Create OBB blit pipeline — same as create_blit_pipeline_internal but uses
- * blit_obb_vert shader module instead of the original blit_vert. */
+/* Create OBB blit pipeline — same as create_blit_pipeline_internal but
+ * uses blit_native_frag (no UV discard: the tight OBB quad already limits
+ * coverage) instead of blit_native_fs_frag. Both share the single
+ * OBB-quad blit.vert vertex shader. */
 static VkPipeline create_blit_obb_pipeline_internal(VkFormat format, int blend_group, int mode)
 {
-    if (!g_vk_ctx.blit_obb_vert_shader)
-        g_vk_ctx.blit_obb_vert_shader = load_shader_module(g_vk_ctx.device, "blit_obb_vert");
+    if (!g_vk_ctx.vert_shader)
+        g_vk_ctx.vert_shader = load_shader_module(g_vk_ctx.device, "blit_vert");
     if (!g_vk_ctx.native_frag_shader)
         g_vk_ctx.native_frag_shader = load_shader_module(g_vk_ctx.device, "blit_native_frag");
 
     /* Ensure native_pipeline_layout exists (it has the 80B VERTEX|FRAGMENT range) */
     if (!g_vk_ctx.native_pipeline_layout) {
-        if (!g_vk_ctx.vert_shader)
-            g_vk_ctx.vert_shader = load_shader_module(g_vk_ctx.device, "blit_vert");
         VkDescriptorSetLayoutBinding bindings[1] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         };
@@ -1588,7 +1574,7 @@ static VkPipeline create_blit_obb_pipeline_internal(VkFormat format, int blend_g
     }
 
     VkPipelineShaderStageCreateInfo stages[2] = {
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_vk_ctx.blit_obb_vert_shader, "main", NULL},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_vk_ctx.vert_shader, "main", NULL},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_vk_ctx.native_frag_shader, "main", NULL},
     };
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -1819,7 +1805,8 @@ void vg_lite_vulkan_destroy_pipelines(void)
             vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.blit_obb_pipeline_cache[i].pipeline, NULL);
     }
     g_vk_ctx.blit_obb_pipeline_cache_count = 0;
-    if (g_vk_ctx.blit_obb_vert_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.blit_obb_vert_shader, NULL); g_vk_ctx.blit_obb_vert_shader = VK_NULL_HANDLE; }
+    /* blit_obb_vert_shader removed — both blit pipeline families share
+     * g_vk_ctx.vert_shader (single OBB-quad blit.vert), destroyed above. */
 
     for (int i = 0; i < g_vk_ctx.pattern_pipeline_cache_count; i++) {
         if (g_vk_ctx.pattern_pipeline_cache[i].pipeline)
@@ -1830,8 +1817,6 @@ void vg_lite_vulkan_destroy_pipelines(void)
     if (g_vk_ctx.pattern_descriptor_layout) { vkDestroyDescriptorSetLayout(g_vk_ctx.device, g_vk_ctx.pattern_descriptor_layout, NULL); g_vk_ctx.pattern_descriptor_layout = VK_NULL_HANDLE; }
     if (g_vk_ctx.pattern_vert_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.pattern_vert_shader, NULL); g_vk_ctx.pattern_vert_shader = VK_NULL_HANDLE; }
     if (g_vk_ctx.pattern_frag_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.pattern_frag_shader, NULL); g_vk_ctx.pattern_frag_shader = VK_NULL_HANDLE; }
-    if (g_vk_ctx.pattern_stencil_pipeline) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.pattern_stencil_pipeline, NULL); g_vk_ctx.pattern_stencil_pipeline = VK_NULL_HANDLE; }
-    if (g_vk_ctx.pattern_stencil_pipeline_nz) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.pattern_stencil_pipeline_nz, NULL); g_vk_ctx.pattern_stencil_pipeline_nz = VK_NULL_HANDLE; }
     if (g_vk_ctx.pattern_cover_vbo) { vkDestroyBuffer(g_vk_ctx.device, g_vk_ctx.pattern_cover_vbo, NULL); g_vk_ctx.pattern_cover_vbo = VK_NULL_HANDLE; }
     if (g_vk_ctx.pattern_cover_vbo_mem) { vkFreeMemory(g_vk_ctx.device, g_vk_ctx.pattern_cover_vbo_mem, NULL); g_vk_ctx.pattern_cover_vbo_mem = VK_NULL_HANDLE; }
     if (g_vk_ctx.pattern_cover_ibo) { vkDestroyBuffer(g_vk_ctx.device, g_vk_ctx.pattern_cover_ibo, NULL); g_vk_ctx.pattern_cover_ibo = VK_NULL_HANDLE; }
@@ -1846,7 +1831,6 @@ void vg_lite_vulkan_destroy_pipelines(void)
     if (g_vk_ctx.radial_descriptor_layout) { vkDestroyDescriptorSetLayout(g_vk_ctx.device, g_vk_ctx.radial_descriptor_layout, NULL); g_vk_ctx.radial_descriptor_layout = VK_NULL_HANDLE; }
     if (g_vk_ctx.radial_vert_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.radial_vert_shader, NULL); g_vk_ctx.radial_vert_shader = VK_NULL_HANDLE; }
     if (g_vk_ctx.radial_frag_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.radial_frag_shader, NULL); g_vk_ctx.radial_frag_shader = VK_NULL_HANDLE; }
-    if (g_vk_ctx.radial_stencil_pipeline) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.radial_stencil_pipeline, NULL); g_vk_ctx.radial_stencil_pipeline = VK_NULL_HANDLE; }
     if (g_vk_ctx.radial_cover_vbo) { vkDestroyBuffer(g_vk_ctx.device, g_vk_ctx.radial_cover_vbo, NULL); g_vk_ctx.radial_cover_vbo = VK_NULL_HANDLE; }
     if (g_vk_ctx.radial_cover_vbo_mem) { vkFreeMemory(g_vk_ctx.device, g_vk_ctx.radial_cover_vbo_mem, NULL); g_vk_ctx.radial_cover_vbo_mem = VK_NULL_HANDLE; }
     if (g_vk_ctx.radial_cover_ibo) { vkDestroyBuffer(g_vk_ctx.device, g_vk_ctx.radial_cover_ibo, NULL); g_vk_ctx.radial_cover_ibo = VK_NULL_HANDLE; }
@@ -1857,7 +1841,6 @@ void vg_lite_vulkan_destroy_pipelines(void)
             vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.grad_pipeline_cache[i].pipeline, NULL);
     }
     g_vk_ctx.grad_pipeline_cache_count = 0;
-    if (g_vk_ctx.grad_stencil_pipeline) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.grad_stencil_pipeline, NULL); g_vk_ctx.grad_stencil_pipeline = VK_NULL_HANDLE; }
     if (g_vk_ctx.grad_cover_pipeline) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.grad_cover_pipeline, NULL); g_vk_ctx.grad_cover_pipeline = VK_NULL_HANDLE; }
     if (g_vk_ctx.grad_cover_vbo) { vkDestroyBuffer(g_vk_ctx.device, g_vk_ctx.grad_cover_vbo, NULL); g_vk_ctx.grad_cover_vbo = VK_NULL_HANDLE; }
     if (g_vk_ctx.grad_cover_vbo_mem) { vkFreeMemory(g_vk_ctx.device, g_vk_ctx.grad_cover_vbo_mem, NULL); g_vk_ctx.grad_cover_vbo_mem = VK_NULL_HANDLE; }
@@ -1867,11 +1850,146 @@ void vg_lite_vulkan_destroy_pipelines(void)
     if (g_vk_ctx.grad_descriptor_layout) { vkDestroyDescriptorSetLayout(g_vk_ctx.device, g_vk_ctx.grad_descriptor_layout, NULL); g_vk_ctx.grad_descriptor_layout = VK_NULL_HANDLE; }
     if (g_vk_ctx.grad_vert_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.grad_vert_shader, NULL); g_vk_ctx.grad_vert_shader = VK_NULL_HANDLE; }
     if (g_vk_ctx.grad_frag_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.grad_frag_shader, NULL); g_vk_ctx.grad_frag_shader = VK_NULL_HANDLE; }
+
+    /* Shared stencil layer (all draw families) — invalidated here so a
+     * sample-count switch (invalidate_all_msaa_state) and teardown both
+     * rebuild/destroy the pair; recreated lazily by
+     * vg_lite_vulkan_init_stencil_pipeline(). */
+    if (g_vk_ctx.stencil_pipeline_even) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.stencil_pipeline_even, NULL); g_vk_ctx.stencil_pipeline_even = VK_NULL_HANDLE; }
+    if (g_vk_ctx.stencil_pipeline_nz) { vkDestroyPipeline(g_vk_ctx.device, g_vk_ctx.stencil_pipeline_nz, NULL); g_vk_ctx.stencil_pipeline_nz = VK_NULL_HANDLE; }
+    if (g_vk_ctx.stencil_pipeline_layout) { vkDestroyPipelineLayout(g_vk_ctx.device, g_vk_ctx.stencil_pipeline_layout, NULL); g_vk_ctx.stencil_pipeline_layout = VK_NULL_HANDLE; }
+    if (g_vk_ctx.stencil_vert_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.stencil_vert_shader, NULL); g_vk_ctx.stencil_vert_shader = VK_NULL_HANDLE; }
+    if (g_vk_ctx.stencil_frag_shader) { vkDestroyShaderModule(g_vk_ctx.device, g_vk_ctx.stencil_frag_shader, NULL); g_vk_ctx.stencil_frag_shader = VK_NULL_HANDLE; }
+}
+
+void vg_lite_vulkan_init_stencil_pipeline(VkFormat format)
+{
+    if (g_vk_ctx.stencil_pipeline_even) return;
+
+    g_vk_ctx.stencil_vert_shader = load_shader_module(g_vk_ctx.device, "stencil_vert");
+    g_vk_ctx.stencil_frag_shader = load_shader_module(g_vk_ctx.device, "stencil_frag");
+
+    /* Layout: 0 descriptor sets (the stencil pass consumes no paint
+     * textures) + ONE push constant range: mat3 path_matrix, 48B
+     * (std140 = 3 vec4 columns), vertex stage only. */
+    VkPushConstantRange pc_range = {0};
+    pc_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pc_range.offset = 0;
+    pc_range.size = 48;
+
+    VkPipelineLayoutCreateInfo pl_ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl_ci.pushConstantRangeCount = 1;
+    pl_ci.pPushConstantRanges = &pc_range;
+    VK_CHECK(vkCreatePipelineLayout(g_vk_ctx.device, &pl_ci, NULL, &g_vk_ctx.stencil_pipeline_layout));
+
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_vk_ctx.stencil_vert_shader, "main", NULL},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_vk_ctx.stencil_frag_shader, "main", NULL},
+    };
+
+    VkVertexInputBindingDescription binding = {0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attr = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &binding;
+    vi.vertexAttributeDescriptionCount = 1;
+    vi.pVertexAttributeDescriptions = &attr;
+
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    /* frontFace is irrelevant with cullMode NONE and both variants:
+     * even-odd INVERT is winding-agnostic, non-zero INCR/DECR is
+     * sign-agnostic (cover tests != 0). CLOCKWISE matches the former
+     * pattern stencil pipelines. */
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.lineWidth = 1.0f;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = g_msaa_samples;
+    ms.minSampleShading = 1.0f;
+
+    /* No color write (the null frag exists only because Vulkan requires
+     * a fragment stage on every graphics pipeline). */
+    VkPipelineColorBlendAttachmentState stencil_cba = {0};
+    stencil_cba.colorWriteMask = 0;
+    VkPipelineColorBlendStateCreateInfo stencil_cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    stencil_cb.attachmentCount = 1;
+    stencil_cb.pAttachments = &stencil_cba;
+
+    VkPipelineDepthStencilStateCreateInfo stencil_ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    stencil_ds.depthTestEnable = VK_FALSE;
+    stencil_ds.depthWriteEnable = VK_FALSE;
+    stencil_ds.stencilTestEnable = VK_TRUE;
+    stencil_ds.front.failOp = VK_STENCIL_OP_KEEP;
+    stencil_ds.front.passOp = VK_STENCIL_OP_INVERT;
+    stencil_ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
+    stencil_ds.front.compareOp = VK_COMPARE_OP_ALWAYS;
+    stencil_ds.front.compareMask = 0x01;
+    stencil_ds.front.writeMask = 0x01;
+    stencil_ds.front.reference = 0;
+    stencil_ds.back = stencil_ds.front;
+
+    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vs.viewportCount = 1;
+    vs.scissorCount = 1;
+
+    VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn_ci = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn_ci.dynamicStateCount = 2;
+    dyn_ci.pDynamicStates = dyn_states;
+
+    VkRenderPass rp = vg_lite_vulkan_create_render_pass(format);
+
+    VkGraphicsPipelineCreateInfo gp_ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gp_ci.stageCount = 2;
+    gp_ci.pStages = stages;
+    gp_ci.pVertexInputState = &vi;
+    gp_ci.pInputAssemblyState = &ia;
+    gp_ci.pViewportState = &vs;
+    gp_ci.pRasterizationState = &rs;
+    gp_ci.pMultisampleState = &ms;
+    gp_ci.pColorBlendState = &stencil_cb;
+    gp_ci.pDepthStencilState = &stencil_ds;
+    gp_ci.pDynamicState = &dyn_ci;
+    gp_ci.layout = g_vk_ctx.stencil_pipeline_layout;
+    gp_ci.renderPass = rp;
+    gp_ci.subpass = 0;
+
+    /* Variant A (even-odd): INVERT LSB on every triangle pass. */
+    VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.stencil_pipeline_even));
+
+    /* Variant B (non-zero): front +1 / back -1 over the full 8-bit stencil
+     * (writeMask 0x01 would fold the +/-1 count into a bit0 parity toggle,
+     * degenerating to even-odd). cullMode stays NONE so mirror matrices
+     * (negative determinant) keep the winding sign correct automatically.
+     * The matching cover pipelines use 8-bit masks
+     * (vg_lite_vulkan_get_pattern_cover_pipeline etc.). */
+    if (!g_vk_ctx.stencil_pipeline_nz) {
+        stencil_ds.front.passOp = VK_STENCIL_OP_INCREMENT_AND_WRAP;
+        stencil_ds.front.writeMask = 0xFF;
+        stencil_ds.back = stencil_ds.front;
+        stencil_ds.back.passOp = VK_STENCIL_OP_DECREMENT_AND_WRAP;
+        VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.stencil_pipeline_nz));
+    }
+
+    vkDestroyRenderPass(g_vk_ctx.device, rp, NULL);
+}
+
+VkPipeline vg_lite_vulkan_get_stencil_pipeline(int nonzero)
+{
+    return nonzero ? g_vk_ctx.stencil_pipeline_nz
+                   : g_vk_ctx.stencil_pipeline_even;
 }
 
 void vg_lite_vulkan_init_pattern_pipeline(VkFormat format)
 {
-    if (g_vk_ctx.pattern_stencil_pipeline) return;
+    if (g_vk_ctx.pattern_vert_shader) return;
+
+    /* Stencil pass is the shared stencil layer (all draw families). */
+    vg_lite_vulkan_init_stencil_pipeline(format);
 
     g_vk_ctx.pattern_vert_shader = load_shader_module(g_vk_ctx.device, "pattern_vert");
     g_vk_ctx.pattern_frag_shader = load_shader_module(g_vk_ctx.device, "pattern_frag");
@@ -1907,91 +2025,9 @@ void vg_lite_vulkan_init_pattern_pipeline(VkFormat format)
         VK_CHECK(vkCreatePipelineLayout(g_vk_ctx.device, &pl_ci, NULL, &g_vk_ctx.pattern_pipeline_layout));
     }
 
-    VkPipelineShaderStageCreateInfo stages[2] = {
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_vk_ctx.pattern_vert_shader, "main", NULL},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_vk_ctx.pattern_frag_shader, "main", NULL},
-    };
-
-    VkVertexInputBindingDescription binding = {0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attr = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = 1;
-    vi.pVertexBindingDescriptions = &binding;
-    vi.vertexAttributeDescriptionCount = 1;
-    vi.pVertexAttributeDescriptions = &attr;
-
-    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.lineWidth = 1.0f;
-    rs.cullMode = VK_CULL_MODE_NONE;
-    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
-
-    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = g_msaa_samples;
-    ms.minSampleShading = 1.0f;
-
-    VkPipelineColorBlendAttachmentState stencil_cba = {0};
-    stencil_cba.colorWriteMask = 0;
-    VkPipelineColorBlendStateCreateInfo stencil_cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    stencil_cb.attachmentCount = 1;
-    stencil_cb.pAttachments = &stencil_cba;
-
-    VkPipelineDepthStencilStateCreateInfo stencil_ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    stencil_ds.stencilTestEnable = VK_TRUE;
-    stencil_ds.front.failOp = VK_STENCIL_OP_KEEP;
-    stencil_ds.front.passOp = VK_STENCIL_OP_INVERT;
-    stencil_ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
-    stencil_ds.front.compareOp = VK_COMPARE_OP_ALWAYS;
-    stencil_ds.front.compareMask = 0x01;
-    stencil_ds.front.writeMask = 0x01;
-    stencil_ds.front.reference = 0;
-    stencil_ds.back = stencil_ds.front;
-
-    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vs.viewportCount = 1;
-    vs.scissorCount = 1;
-
-    VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn_ci = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dyn_ci.dynamicStateCount = 2;
-    dyn_ci.pDynamicStates = dyn_states;
-
-    VkRenderPass rp = vg_lite_vulkan_create_render_pass(format);
-
-    VkGraphicsPipelineCreateInfo gp_ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    gp_ci.stageCount = 2;
-    gp_ci.pStages = stages;
-    gp_ci.pVertexInputState = &vi;
-    gp_ci.pInputAssemblyState = &ia;
-    gp_ci.pViewportState = &vs;
-    gp_ci.pRasterizationState = &rs;
-    gp_ci.pMultisampleState = &ms;
-    gp_ci.pColorBlendState = &stencil_cb;
-    gp_ci.pDepthStencilState = &stencil_ds;
-    gp_ci.pDynamicState = &dyn_ci;
-    gp_ci.layout = g_vk_ctx.pattern_pipeline_layout;
-    gp_ci.renderPass = rp;
-    gp_ci.subpass = 0;
-
-    VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.pattern_stencil_pipeline));
-
-    /* NON_ZERO winding variant: front +1 / back -1 over the full 8-bit stencil
-     * (writeMask 0x01 would fold the +/-1 count into a bit0 parity toggle,
-     * degenerating to even-odd). cullMode stays NONE so mirror matrices
-     * (negative determinant) keep the winding sign correct automatically.
-     * The matching cover pipeline switches to 8-bit masks in
-     * vg_lite_vulkan_get_pattern_cover_pipeline(). */
-    if (!g_vk_ctx.pattern_stencil_pipeline_nz) {
-        stencil_ds.front.passOp = VK_STENCIL_OP_INCREMENT_AND_WRAP;
-        stencil_ds.front.writeMask = 0xFF;
-        stencil_ds.back = stencil_ds.front;
-        stencil_ds.back.passOp = VK_STENCIL_OP_DECREMENT_AND_WRAP;
-        VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.pattern_stencil_pipeline_nz));
-    }
-
-    vkDestroyRenderPass(g_vk_ctx.device, rp, NULL);
+    /* Stencil pass is the shared stencil layer (all draw families) - no
+     * per-family stencil pipeline here anymore. The cover pipelines are
+     * built on demand by vg_lite_vulkan_get_pattern_cover_pipeline(). */
 
     /* Cover quad VBO: fullscreen triangle-list quad */
     VkBufferCreateInfo vbo_ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -2130,7 +2166,10 @@ VkPipeline vg_lite_vulkan_get_pattern_cover_pipeline(VkFormat format, int blend_
 
 void vg_lite_vulkan_init_radial_pipeline(VkFormat format)
 {
-    if (g_vk_ctx.radial_stencil_pipeline) return;
+    if (g_vk_ctx.radial_vert_shader) return;
+
+    /* Stencil pass is the shared stencil layer (all draw families). */
+    vg_lite_vulkan_init_stencil_pipeline(format);
 
     g_vk_ctx.radial_vert_shader = load_shader_module(g_vk_ctx.device, "radial_vert");
     g_vk_ctx.radial_frag_shader = load_shader_module(g_vk_ctx.device, "radial_frag");
@@ -2167,78 +2206,9 @@ void vg_lite_vulkan_init_radial_pipeline(VkFormat format)
         VK_CHECK(vkCreatePipelineLayout(g_vk_ctx.device, &pl_ci, NULL, &g_vk_ctx.radial_pipeline_layout));
     }
 
-    VkPipelineShaderStageCreateInfo stages[2] = {
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT,   g_vk_ctx.radial_vert_shader, "main", NULL},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_vk_ctx.radial_frag_shader, "main", NULL},
-    };
-
-    VkVertexInputBindingDescription binding = {0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attr = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = 1;
-    vi.pVertexBindingDescriptions = &binding;
-    vi.vertexAttributeDescriptionCount = 1;
-    vi.pVertexAttributeDescriptions = &attr;
-
-    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.lineWidth = 1.0f;
-    rs.cullMode = VK_CULL_MODE_NONE;
-    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
-
-    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = g_msaa_samples;
-    ms.minSampleShading = 1.0f;
-
-    /* Stencil pass: no color write, INVERT on pass. */
-    VkPipelineColorBlendAttachmentState stencil_cba = {0};
-    stencil_cba.colorWriteMask = 0;
-    VkPipelineColorBlendStateCreateInfo stencil_cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    stencil_cb.attachmentCount = 1;
-    stencil_cb.pAttachments = &stencil_cba;
-
-    VkPipelineDepthStencilStateCreateInfo stencil_ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    stencil_ds.stencilTestEnable = VK_TRUE;
-    stencil_ds.front.failOp = VK_STENCIL_OP_KEEP;
-    stencil_ds.front.passOp = VK_STENCIL_OP_INVERT;
-    stencil_ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
-    stencil_ds.front.compareOp = VK_COMPARE_OP_ALWAYS;
-    stencil_ds.front.compareMask = 0x01;
-    stencil_ds.front.writeMask = 0x01;
-    stencil_ds.front.reference = 0;
-    stencil_ds.back = stencil_ds.front;
-
-    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vs.viewportCount = 1;
-    vs.scissorCount = 1;
-
-    VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn_ci = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dyn_ci.dynamicStateCount = 2;
-    dyn_ci.pDynamicStates = dyn_states;
-
-    VkRenderPass rp = vg_lite_vulkan_create_render_pass(format);
-
-    VkGraphicsPipelineCreateInfo gp_ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    gp_ci.stageCount = 2;
-    gp_ci.pStages = stages;
-    gp_ci.pVertexInputState = &vi;
-    gp_ci.pInputAssemblyState = &ia;
-    gp_ci.pViewportState = &vs;
-    gp_ci.pRasterizationState = &rs;
-    gp_ci.pMultisampleState = &ms;
-    gp_ci.pColorBlendState = &stencil_cb;
-    gp_ci.pDepthStencilState = &stencil_ds;
-    gp_ci.pDynamicState = &dyn_ci;
-    gp_ci.layout = g_vk_ctx.radial_pipeline_layout;
-    gp_ci.renderPass = rp;
-    gp_ci.subpass = 0;
-
-    VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.radial_stencil_pipeline));
-
-    vkDestroyRenderPass(g_vk_ctx.device, rp, NULL);
+    /* Stencil pass is the shared stencil layer - no radial stencil
+     * pipeline here anymore. The cover pipelines are built on demand by
+     * vg_lite_vulkan_get_radial_cover_pipeline(). */
 
     /* Cover quad VBO: fullscreen triangle-list quad (4 verts). */
     VkBufferCreateInfo vbo_ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -2372,7 +2342,10 @@ VkPipeline vg_lite_vulkan_get_radial_cover_pipeline(VkFormat format, int blend_g
 
 void vg_lite_vulkan_init_grad_pipeline(VkFormat format)
 {
-    if (g_vk_ctx.grad_stencil_pipeline) return;
+    if (g_vk_ctx.grad_vert_shader) return;
+
+    /* Stencil pass is the shared stencil layer (all draw families). */
+    vg_lite_vulkan_init_stencil_pipeline(format);
 
     g_vk_ctx.grad_vert_shader = load_shader_module(g_vk_ctx.device, "gradient_vert");
     g_vk_ctx.grad_frag_shader = load_shader_module(g_vk_ctx.device, "gradient_frag");
@@ -2417,9 +2390,6 @@ void vg_lite_vulkan_init_grad_pipeline(VkFormat format)
     vi.vertexAttributeDescriptionCount = 1;
     vi.pVertexAttributeDescriptions = &attr;
 
-    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.lineWidth = 1.0f;
     rs.cullMode = VK_CULL_MODE_NONE;
@@ -2428,51 +2398,9 @@ void vg_lite_vulkan_init_grad_pipeline(VkFormat format)
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = g_msaa_samples;
 
-    VkPipelineColorBlendAttachmentState stencil_cba = {0};
-    stencil_cba.colorWriteMask = 0;
-    VkPipelineColorBlendStateCreateInfo stencil_cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    stencil_cb.attachmentCount = 1;
-    stencil_cb.pAttachments = &stencil_cba;
-
-    VkPipelineDepthStencilStateCreateInfo stencil_ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    stencil_ds.stencilTestEnable = VK_TRUE;
-    stencil_ds.front.failOp = VK_STENCIL_OP_KEEP;
-    stencil_ds.front.passOp = VK_STENCIL_OP_INVERT;
-    stencil_ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
-    stencil_ds.front.compareOp = VK_COMPARE_OP_ALWAYS;
-    stencil_ds.front.compareMask = 0x01;
-    stencil_ds.front.writeMask = 0x01;
-    stencil_ds.front.reference = 0;
-    stencil_ds.back = stencil_ds.front;
-
-    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vs.viewportCount = 1;
-    vs.scissorCount = 1;
-
-    VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn_ci = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dyn_ci.dynamicStateCount = 2;
-    dyn_ci.pDynamicStates = dyn_states;
-
-    VkRenderPass rp = vg_lite_vulkan_create_render_pass(format);
-
-    VkGraphicsPipelineCreateInfo gp_ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    gp_ci.stageCount = 2;
-    gp_ci.pStages = stages;
-    gp_ci.pVertexInputState = &vi;
-    gp_ci.pInputAssemblyState = &ia;
-    gp_ci.pViewportState = &vs;
-    gp_ci.pRasterizationState = &rs;
-    gp_ci.pMultisampleState = &ms;
-    gp_ci.pColorBlendState = &stencil_cb;
-    gp_ci.pDepthStencilState = &stencil_ds;
-    gp_ci.pDynamicState = &dyn_ci;
-    gp_ci.layout = g_vk_ctx.grad_pipeline_layout;
-    gp_ci.renderPass = rp;
-    gp_ci.subpass = 0;
-
-    VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.grad_stencil_pipeline));
-
+    /* Fixed cover pipeline (the stencil pass is the shared stencil layer;
+     * per-(format,blend) cover variants are built on demand by
+     * vg_lite_vulkan_get_grad_cover_pipeline()). */
     VkPipelineDepthStencilStateCreateInfo cover_ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     cover_ds.stencilTestEnable = VK_TRUE;
     cover_ds.front.failOp = VK_STENCIL_OP_KEEP;
@@ -2493,9 +2421,32 @@ void vg_lite_vulkan_init_grad_pipeline(VkFormat format)
     cover_cb.attachmentCount = 1;
     cover_cb.pAttachments = &cover_cba;
 
+    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vs.viewportCount = 1;
+    vs.scissorCount = 1;
+
+    VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn_ci = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn_ci.dynamicStateCount = 2;
+    dyn_ci.pDynamicStates = dyn_states;
+
+    VkRenderPass rp = vg_lite_vulkan_create_render_pass(format);
+
+    VkGraphicsPipelineCreateInfo gp_ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gp_ci.stageCount = 2;
+    gp_ci.pStages = stages;
+    gp_ci.pVertexInputState = &vi;
     gp_ci.pInputAssemblyState = &cover_ia;
+    gp_ci.pViewportState = &vs;
+    gp_ci.pRasterizationState = &rs;
+    gp_ci.pMultisampleState = &ms;
     gp_ci.pColorBlendState = &cover_cb;
     gp_ci.pDepthStencilState = &cover_ds;
+    gp_ci.pDynamicState = &dyn_ci;
+    gp_ci.layout = g_vk_ctx.grad_pipeline_layout;
+    gp_ci.renderPass = rp;
+    gp_ci.subpass = 0;
+
     VK_CHECK(vkCreateGraphicsPipelines(g_vk_ctx.device, VK_NULL_HANDLE, 1, &gp_ci, NULL, &g_vk_ctx.grad_cover_pipeline));
 
     vkDestroyRenderPass(g_vk_ctx.device, rp, NULL);

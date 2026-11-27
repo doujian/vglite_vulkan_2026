@@ -75,14 +75,6 @@ uint8_t *a4_shadow;
 uint8_t *a4_mapped;
 uint32_t gpu_pitch;              /* expanded row pitch on the GPU side */
 int a4_gpu_dirty;                /* GPU rendered into expanded image; shadow needs repack on read */
-/* OPENVG_sRGBA_8888: CPU keeps the VGLite [A,B,G,R] word layout in
- * srgb_shadow; the GPU image is R8G8B8A8_SRGB holding rotated [R,G,B,A]
- * words so the hardware sRGB decode hits exactly R,G,B and alpha passes
- * through. srgb_mapped = host-mapped rotated pixels (LINEAR only, includes
- * layout offset; row pitch shared with gpu_pitch). */
-uint8_t *srgb_shadow;
-uint8_t *srgb_mapped;
-int srgb_gpu_dirty;
 /* VG_LITE_ARGB8888: CPU keeps the VGLite [A,R,G,B] byte layout in
  * argb_shadow; the GPU image is R8G8B8A8_UNORM holding native [R,G,B,A]
  * bytes (no sampling swizzle needed — the identity view reads correctly).
@@ -96,10 +88,6 @@ int argb_gpu_dirty;
 /* Expand+upload the packed A4 shadow to the GPU R8 image. Call before any
  * GPU use of an A4 buffer (blit/draw source, after CPU writes). */
 vg_lite_error_t vg_lite_a4_sync_to_gpu(vg_lite_buffer_t *buffer);
-
-/* Rotate+upload the [A,B,G,R] srgb shadow to the GPU [R,G,B,A] _SRGB image.
- * Call before any GPU use of an OPENVG_sRGBA_8888 buffer. */
-vg_lite_error_t vg_lite_srgb_sync_to_gpu(vg_lite_buffer_t *buffer);
 
 /* Rotate+upload the [A,R,G,B] shadow to the GPU native [R,G,B,A] image.
  * Call before any GPU use of a VG_LITE_ARGB8888 buffer. */
@@ -162,16 +150,12 @@ typedef struct {
     VkDeviceMemory blit_ssbo_memory;
     void *blit_ssbo_mapped;
 
-    /* Pattern pipeline for vg_lite_draw_pattern */
+    /* Pattern pipeline for vg_lite_draw_pattern (cover pass only - the
+     * stencil pass is the shared stencil layer below) */
     VkPipelineLayout pattern_pipeline_layout;
     VkDescriptorSetLayout pattern_descriptor_layout;
     VkShaderModule pattern_vert_shader;
     VkShaderModule pattern_frag_shader;
-    VkPipeline pattern_stencil_pipeline;
-    /* NON_ZERO winding variant: front INCREMENT_AND_WRAP / back DECREMENT_AND_WRAP,
-     * writeMask 0xFF (the LSB-masked even-odd pipeline would fold +/-1 into a
-     * bit0 parity toggle). See docs/pattern_fillrule_color_design.md */
-    VkPipeline pattern_stencil_pipeline_nz;
     VkBuffer pattern_cover_vbo;
     VkDeviceMemory pattern_cover_vbo_mem;
     VkBuffer pattern_cover_ibo;
@@ -179,14 +163,13 @@ typedef struct {
     pipeline_cache_entry_t pattern_pipeline_cache[MAX_PIPELINE_CACHE];
     int pattern_pipeline_cache_count;
 
-    /* Radial gradient pipeline (stencil + cover, radial-dedicated shaders).
-     * Structure mirrors pattern pipeline; shaders compute g = gLin + sqrt(gRad)
+    /* Radial gradient pipeline (cover pass only; stencil pass = shared
+     * stencil layer below). Shaders compute g = gLin + sqrt(gRad)
      * per pixel and sample a 1D ramp LUT. See FIXES.md #26. */
     VkPipelineLayout    radial_pipeline_layout;
     VkDescriptorSetLayout radial_descriptor_layout;
     VkShaderModule      radial_vert_shader;
     VkShaderModule      radial_frag_shader;
-    VkPipeline          radial_stencil_pipeline;
     VkBuffer            radial_cover_vbo;
     VkDeviceMemory      radial_cover_vbo_mem;
     VkBuffer            radial_cover_ibo;
@@ -211,7 +194,6 @@ typedef struct {
     VkDescriptorSetLayout grad_descriptor_layout;
     VkShaderModule grad_vert_shader;
     VkShaderModule grad_frag_shader;
-    VkPipeline grad_stencil_pipeline;
     VkPipeline grad_cover_pipeline;
     VkBuffer grad_cover_vbo;
     VkDeviceMemory grad_cover_vbo_mem;
@@ -225,9 +207,30 @@ typedef struct {
     int scissor_count;
     int scissor_enabled;
 
-/* OBB blit optimization */
-VkShaderModule blit_obb_vert_shader;
-uint8_t use_obb_blit;                /* 0 = original fullscreen, 1 = OBB pipeline */
+    /* Shared stencil layer - ONE stencil pipeline pair for ALL draw
+     * families (plain fill, pattern, linear/radial gradient). The
+     * stencil pass consumes only path geometry, never paint, so the
+     * layout has 0 descriptor sets and a single 48B push constant
+     * (mat3 path_matrix, VERTEX stage, std140 column packing, no
+     * in-shader transpose - same convention as pattern.vert).
+     *   stencil_pipeline_even: EVEN_ODD - passOp INVERT, masks 0x01
+     *   stencil_pipeline_nz:   NON_ZERO - front INCREMENT_AND_WRAP /
+     *                          back DECREMENT_AND_WRAP, writeMask 0xFF
+     * cullMode NONE + one frontFace (CLOCKWISE, matching pattern):
+     * even-odd is winding-agnostic (INVERT parity), non-zero is
+     * sign-agnostic (cover tests != 0).
+     * Created lazily by vg_lite_vulkan_init_stencil_pipeline(),
+     * destroyed (and rebuilt on next use) by
+     * vg_lite_vulkan_destroy_pipelines() on close / MSAA switch. */
+    VkPipelineLayout stencil_pipeline_layout;
+    VkShaderModule stencil_vert_shader;
+    VkShaderModule stencil_frag_shader;
+    VkPipeline stencil_pipeline_even;
+    VkPipeline stencil_pipeline_nz;
+
+/* OBB blit optimization (blit.vert is the single OBB-quad vertex shader
+ * shared by both the OBB and fullscreen pipeline families) */
+uint8_t use_obb_blit;                /* 0 = fullscreen quad, 1 = tight OBB quad */
 pipeline_cache_entry_t blit_obb_pipeline_cache[MAX_PIPELINE_CACHE];
 int blit_obb_pipeline_cache_count;
 
@@ -262,17 +265,6 @@ extern vk_context_t g_vk_ctx;
  * they are lazily rebuilt with the new sample count. */
 extern VkSampleCountFlagBits g_msaa_samples;
 void vg_lite_vulkan_set_msaa_samples(int samples);
-
-/* Runtime blit-path MSAA switch (replaces the former VGLITE_BLIT_MSAA
- * compile-time macro; initial value from the VGLITE_BLIT_MSAA=0|1 env var
- * at vg_lite_init, default 1).
- * 1 = MSRTSS render passes + native-msaa pipelines for vg_lite_blit,
- * 0 = plain 1x render passes + no-msaa pipelines.
- * The draw path is not affected (always MSRTSS, same semantics as the old
- * compile axis). Switching flushes pending work and invalidates every
- * cached render pass, MSAA attachment and pipeline; they rebuild lazily. */
-extern int g_blit_msaa;
-void vg_lite_vulkan_set_blit_msaa(int enable);
 
 /* MSRTSS (multisampled render to single sampled) control. */
 int vg_lite_vulkan_msrtss_enabled(void);        /* 1 = active MSRTSS path */
@@ -329,6 +321,12 @@ void vg_lite_vulkan_destroy_pipelines(void);
 
 void vg_lite_vulkan_init_grad_pipeline(VkFormat format);
 VkPipeline vg_lite_vulkan_get_grad_cover_pipeline(VkFormat format, int blend_group);
+
+/* Shared stencil layer (all draw families' stencil pass). Lazily builds
+ * the even-odd / non-zero pipeline pair against a render pass for
+ * `format`. fill_rule nonzero selects the INCR/DECR variant. */
+void vg_lite_vulkan_init_stencil_pipeline(VkFormat format);
+VkPipeline vg_lite_vulkan_get_stencil_pipeline(int nonzero);
 
 VkRenderPass vg_lite_vulkan_create_render_pass(VkFormat format);
 

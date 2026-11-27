@@ -11,6 +11,7 @@
 #include "vg_lite_math.h"
 #include "shader_loader.h"
 #include "geom_dump.h"
+#include "vg_lite_batch.h"
 
 /* Global pointer to the buffer with a pending fullscreen clear.
  * Set by vg_lite_clear, consumed by blit/draw, flushed by finish/read_ptr.
@@ -158,14 +159,10 @@ vg_lite_error_t vg_lite_init(vg_lite_uint32_t tess_width, vg_lite_uint32_t tess_
     if (env && (strcmp(env, "2") == 0 || strcmp(env, "4") == 0))
         vg_lite_vulkan_set_msaa_samples(atoi(env));
     /* Runtime feature switches (former compile-time axes) — initial value
-     * from environment so one build can sweep all 8 configurations; tests
+     * from environment so one build can sweep all 4 configurations; tests
      * may flip them later via the public APIs:
      *   VGLITE_TARGET_OPTIMAL = 0|1  target-buffer tiling (default 0 = LINEAR)
-     *   VGLITE_BLIT_MSAA      = 0|1  blit-path MSAA   (default 1 = MSRTSS)
      *   VGLITE_BLIT_OBB       = 0|1  blit geometry    (default 1 = OBB quad) */
-    env = getenv("VGLITE_BLIT_MSAA");
-    if (env && (strcmp(env, "0") == 0 || strcmp(env, "1") == 0))
-        vg_lite_vulkan_set_blit_msaa(atoi(env));
     env = getenv("VGLITE_BLIT_OBB");
     if (env && (strcmp(env, "0") == 0 || strcmp(env, "1") == 0))
         vg_lite_set_blit_obb_mode((vg_lite_uint32_t)atoi(env));
@@ -186,6 +183,9 @@ vg_lite_error_t vg_lite_set_msaa_samples(int samples)
 vg_lite_error_t vg_lite_close(void)
 {
     if (!g_initialized) return VG_LITE_SUCCESS;
+    /* Drain any queued ops before tearing down pipelines/samplers they
+     * captured handles from. */
+    vg_lite_batch_flush();
     vg_lite_draw_cleanup();
     destroy_sampler();
     vg_lite_vulkan_destroy();
@@ -253,6 +253,31 @@ vg_lite_error_t vg_lite_allocate(vg_lite_buffer_t *buffer)
                               VK_IMAGE_USAGE_SAMPLED_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    /* VG_LITE_R8G8B8_SRGB is source-only: R8G8B8_SRGB is not supported as
+     * a color attachment on common drivers (no blending into it), and
+     * demanding that usage makes every tiling probe fail. Drop
+     * COLOR_ATTACHMENT so a sampled image is allocatable. */
+    if (buffer->format == VG_LITE_R8G8B8_SRGB)
+        usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    /* VG_LITE_R8G8B8_SRGB maps 1:1 to VK_FORMAT_R8G8B8_SRGB (true 24bpp,
+     * byte layout identical to the Vulkan image). Many drivers (e.g.
+     * lavapipe — 3-byte texel formats are optional in Vulkan) reject every
+     * R8G8B8_SRGB image combo. There is NO fallback and NO silent
+     * degradation: probe the requested tiling explicitly and fail with a
+     * clear error when the device cannot back the format. */
+    if (buffer->format == VG_LITE_R8G8B8_SRGB) {
+        VkImageFormatProperties probe;
+        if (vkGetPhysicalDeviceImageFormatProperties(g_vk_ctx.physical_device,
+                VK_FORMAT_R8G8B8_SRGB, VK_IMAGE_TYPE_2D, tiling, usage, 0,
+                &probe) != VK_SUCCESS) {
+            printf("[alloc] VG_LITE_R8G8B8_SRGB: device does not support "
+                   "VK_FORMAT_R8G8B8_SRGB images with %s tiling - "
+                   "vg_lite_allocate fails (no fallback, no degradation)\n",
+                   tiling == VK_IMAGE_TILING_OPTIMAL ? "OPTIMAL" : "LINEAR");
+            return VG_LITE_NOT_SUPPORT;
+        }
+    }
 
     /* Decide the buffer shape ONCE here (never per-upload):
      *  1) OPTIMAL + STORAGE + MUTABLE_FORMAT  -> compute-shader upload
@@ -508,15 +533,6 @@ vg_lite_error_t vg_lite_allocate(vg_lite_buffer_t *buffer)
             if (!internal->a4_shadow) return VG_LITE_OUT_OF_MEMORY;
             buffer->memory = internal->a4_shadow;
             /* buffer->stride stays the packed stride from vg_lite_format_stride */
-        } else if (buffer->format == OPENVG_sRGBA_8888) {
-            /* sRGBA: CPU keeps the VGLite [A,B,G,R] words in a shadow buffer;
-             * the GPU image holds rotated [R,G,B,A] words (R8G8B8A8_SRGB) at
-             * layout.rowPitch so the hardware sRGB decode hits R,G,B only. */
-            internal->srgb_mapped = (uint8_t *)mapped + layout.offset;
-            internal->gpu_pitch = (uint32_t)layout.rowPitch;
-            internal->srgb_shadow = calloc(1, (size_t)buffer->stride * buffer->height);
-            if (!internal->srgb_shadow) return VG_LITE_OUT_OF_MEMORY;
-            buffer->memory = internal->srgb_shadow;
         } else if (buffer->format == VG_LITE_ARGB8888) {
             /* ARGB8888: CPU keeps the VGLite [A,R,G,B] bytes in a shadow
              * buffer; the GPU image holds native [R,G,B,A] words at
@@ -541,14 +557,6 @@ vg_lite_error_t vg_lite_allocate(vg_lite_buffer_t *buffer)
         internal->gpu_pitch = buffer->width;
     }
 
-    if (buffer->format == OPENVG_sRGBA_8888 && internal->is_optimal) {
-        /* OPTIMAL sRGBA: shadow for the VGLite [A,B,G,R] CPU layout; staging
-         * rows are tightly packed rotated [R,G,B,A] words. */
-        internal->srgb_shadow = calloc(1, (size_t)buffer->stride * buffer->height);
-        if (!internal->srgb_shadow) return VG_LITE_OUT_OF_MEMORY;
-        buffer->memory = internal->srgb_shadow;
-    }
-
     if (buffer->format == VG_LITE_ARGB8888 && internal->is_optimal) {
         /* OPTIMAL ARGB8888: shadow for the VGLite [A,R,G,B] CPU layout;
          * staging rows are tightly packed native [R,G,B,A] words. */
@@ -566,6 +574,9 @@ vg_lite_error_t vg_lite_allocate(vg_lite_buffer_t *buffer)
 vg_lite_error_t vg_lite_free(vg_lite_buffer_t *buffer)
 {
     if (!buffer || !buffer->handle) return VG_LITE_INVALID_ARGUMENT;
+    /* Emit queued ops referencing this buffer before its internals are
+     * destroyed (they captured target/src handles at enqueue time). */
+    vg_lite_batch_drain_if_referenced(buffer);
     pending_clear_untrack(buffer);
     vg_lite_vulkan_flush_render_pass();
     vg_lite_vulkan_begin_command();
@@ -591,7 +602,6 @@ vg_lite_error_t vg_lite_free(vg_lite_buffer_t *buffer)
     if (internal->mapped_base) vkUnmapMemory(g_vk_ctx.device, internal->memory);
     if (internal->cpu_cache) free(internal->cpu_cache);
     if (internal->a4_shadow) free(internal->a4_shadow);
-    if (internal->srgb_shadow) free(internal->srgb_shadow);
     if (internal->argb_shadow) free(internal->argb_shadow);
     if (internal->memory) vkFreeMemory(g_vk_ctx.device, internal->memory, NULL);
     free(internal);
@@ -606,10 +616,6 @@ void vg_lite_buffer_flush(vg_lite_buffer_t *buffer)
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
     if (buffer->format == VG_LITE_A4) {
         vg_lite_a4_sync_to_gpu(buffer);  /* performs its own flush */
-        return;
-    }
-    if (buffer->format == OPENVG_sRGBA_8888) {
-        vg_lite_srgb_sync_to_gpu(buffer);  /* performs its own flush */
         return;
     }
     if (buffer->format == VG_LITE_ARGB8888) {
@@ -760,6 +766,9 @@ vg_lite_error_t vg_lite_a4_sync_to_gpu(vg_lite_buffer_t *buffer)
 {
     if (!buffer || !buffer->handle) return VG_LITE_INVALID_ARGUMENT;
     if (buffer->format != VG_LITE_A4) return VG_LITE_SUCCESS;
+    /* Emit queued ops that still have to read this buffer's GPU image
+     * before the sync overwrites it. */
+    vg_lite_batch_drain_if_referenced(buffer);
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
     uint8_t *shadow = internal->a4_shadow;
     if (!shadow) return VG_LITE_INVALID_ARGUMENT;
@@ -815,94 +824,6 @@ static vg_lite_error_t a4_download_packed(vg_lite_buffer_t *buffer, uint8_t *dst
 }
 
 /* ------------------------------------------------------------------ */
-/* OPENVG_sRGBA_8888 shadow sync                                       */
-/*                                                                     */
-/* The GPU image is R8G8B8A8_SRGB and stores rotated [R,G,B,A] words:  */
-/* the physical RGB channels carry the VGLite R,G,B so the Vulkan      */
-/* sRGB->linear auto-decode (which llvmpipe applies BEFORE the view    */
-/* swizzle) hits exactly those channels, while the VGLite alpha rides  */
-/* the physical A channel and passes through untouched. The CPU shadow */
-/* keeps the VGLite contract layout [A,B,G,R] per word.                */
-/* cpu word = 0xRRGGBBAA, gpu word = 0xAABBGGRR (full byte reverse). */
-/* ------------------------------------------------------------------ */
-static uint32_t srgb_bswap(uint32_t v)
-{
-    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
-           ((v & 0x00FF0000u) >> 8)  |  (v >> 24);
-}
-
-static void srgb_rotate_row_fwd(const uint8_t *cpu, uint32_t w, uint8_t *gpu)
-{
-    const uint32_t *s = (const uint32_t *)cpu;
-    uint32_t *d = (uint32_t *)gpu;
-    for (uint32_t x = 0; x < w; x++)
-        d[x] = srgb_bswap(s[x]);            /* [A,B,G,R] -> [R,G,B,A] */
-}
-
-static void srgb_rotate_row_inv(const uint8_t *gpu, uint32_t w, uint8_t *cpu)
-{
-    srgb_rotate_row_fwd(gpu, w, cpu);       /* byte reverse is self-inverse */
-}
-
-vg_lite_error_t vg_lite_srgb_sync_to_gpu(vg_lite_buffer_t *buffer)
-{
-    if (!buffer || !buffer->handle) return VG_LITE_INVALID_ARGUMENT;
-    if (buffer->format != OPENVG_sRGBA_8888) return VG_LITE_SUCCESS;
-    buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
-    uint8_t *shadow = internal->srgb_shadow;
-    if (!shadow) return VG_LITE_INVALID_ARGUMENT;
-
-    if (!internal->is_optimal) {
-        /* LINEAR: rotate rows directly into the mapped image memory, flush */
-        for (uint32_t y = 0; y < buffer->height; y++)
-            srgb_rotate_row_fwd(shadow + (size_t)y * buffer->stride, buffer->width,
-                                internal->srgb_mapped + (size_t)y * internal->gpu_pitch);
-        VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-        range.memory = internal->memory;
-        range.offset = 0;
-        range.size = VK_WHOLE_SIZE;
-        vkFlushMappedMemoryRanges(g_vk_ctx.device, 1, &range);
-    } else {
-        /* OPTIMAL: rotate into a tight staging image, upload, drop stale cache */
-        uint32_t size = buffer->width * buffer->height * 4;
-        uint8_t *tmp = malloc(size);
-        if (!tmp) return VG_LITE_OUT_OF_MEMORY;
-        for (uint32_t y = 0; y < buffer->height; y++)
-            srgb_rotate_row_fwd(shadow + (size_t)y * buffer->stride, buffer->width,
-                                tmp + (size_t)y * buffer->width * 4);
-        if (internal->cpu_cache) { free(internal->cpu_cache); internal->cpu_cache = NULL; }
-        vg_lite_error_t err = upload_staging(internal, tmp, size, 0,
-                                             buffer->width, buffer->height);
-        free(tmp);
-        if (err != VG_LITE_SUCCESS) return err;
-    }
-    return VG_LITE_SUCCESS;
-}
-
-/* Rotate the GPU [R,G,B,A] pixels back into the VGLite [A,B,G,R] layout. */
-static vg_lite_error_t srgb_download_vglite(vg_lite_buffer_t *buffer, uint8_t *dst)
-{
-    buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
-    if (!internal->is_optimal) {
-        for (uint32_t y = 0; y < buffer->height; y++)
-            srgb_rotate_row_inv(internal->srgb_mapped + (size_t)y * internal->gpu_pitch,
-                                buffer->width, dst + (size_t)y * buffer->stride);
-        return VG_LITE_SUCCESS;
-    }
-    uint32_t size = buffer->width * buffer->height * 4;
-    uint8_t *tmp = malloc(size);
-    if (!tmp) return VG_LITE_OUT_OF_MEMORY;
-    vg_lite_error_t err = download_staging(internal, tmp, size, 0,
-                                           buffer->width, buffer->height);
-    if (err == VG_LITE_SUCCESS)
-        for (uint32_t y = 0; y < buffer->height; y++)
-            srgb_rotate_row_inv(tmp + (size_t)y * buffer->width * 4, buffer->width,
-                                dst + (size_t)y * buffer->stride);
-    free(tmp);
-    return err;
-}
-
-/* ------------------------------------------------------------------ */
 /* VG_LITE_ARGB8888 shadow sync                                       */
 /*                                                                     */
 /* The GPU image is R8G8B8A8_UNORM and stores native [R,G,B,A] bytes. */
@@ -929,6 +850,9 @@ vg_lite_error_t vg_lite_argb_sync_to_gpu(vg_lite_buffer_t *buffer)
 {
     if (!buffer || !buffer->handle) return VG_LITE_INVALID_ARGUMENT;
     if (buffer->format != VG_LITE_ARGB8888) return VG_LITE_SUCCESS;
+    /* Emit queued ops that still have to read this buffer's GPU image
+     * before the sync overwrites it. */
+    vg_lite_batch_drain_if_referenced(buffer);
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
     uint8_t *shadow = internal->argb_shadow;
     if (!shadow) return VG_LITE_INVALID_ARGUMENT;
@@ -1097,16 +1021,14 @@ static void resolve_dirty_before_cpu_read(vg_lite_buffer_t *buffer);
 vg_lite_error_t vg_lite_buffer_write(vg_lite_buffer_t *buffer, const void *src_data)
 {
     if (!buffer || !buffer->handle || !src_data) return VG_LITE_INVALID_ARGUMENT;
+    /* Emit queued ops that still reference this buffer before the CPU
+     * data overwrites it. */
+    vg_lite_batch_drain_if_referenced(buffer);
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
     if (buffer->format == VG_LITE_A4) {
         /* Write packed bytes into the shadow, then expand to the GPU image */
         memcpy(internal->a4_shadow, src_data, buffer->stride * buffer->height);
         return vg_lite_a4_sync_to_gpu(buffer);
-    }
-    if (buffer->format == OPENVG_sRGBA_8888) {
-        /* Write [A,B,G,R] words into the shadow, then rotate to the GPU */
-        memcpy(internal->srgb_shadow, src_data, buffer->stride * buffer->height);
-        return vg_lite_srgb_sync_to_gpu(buffer);
     }
     if (buffer->format == VG_LITE_ARGB8888) {
         /* Write [A,R,G,B] bytes into the shadow, then rotate to the GPU */
@@ -1136,11 +1058,6 @@ vg_lite_error_t vg_lite_buffer_download(vg_lite_buffer_t *buffer, void *dst_data
         vg_lite_finish();
         return a4_download_packed(buffer, dst_data);
     }
-    if (buffer->format == OPENVG_sRGBA_8888) {
-        /* Rotate the GPU [R,G,B,A] pixels back into [A,B,G,R] */
-        vg_lite_finish();
-        return srgb_download_vglite(buffer, dst_data);
-    }
     if (buffer->format == VG_LITE_ARGB8888) {
         /* Rotate the GPU native [R,G,B,A] pixels back into [A,R,G,B] */
         vg_lite_finish();
@@ -1164,8 +1081,7 @@ vg_lite_error_t vg_lite_buffer_download_image(vg_lite_buffer_t *buffer, void *ds
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
 
     /* Shadow-layout formats keep their pack/rotate download contract */
-    if (buffer->format == VG_LITE_A4 || buffer->format == OPENVG_sRGBA_8888 ||
-        buffer->format == VG_LITE_ARGB8888)
+    if (buffer->format == VG_LITE_A4 || buffer->format == VG_LITE_ARGB8888)
         return vg_lite_buffer_download(buffer, dst_data);
 
     /* MSAA/MSRTSS: resolve pending scratch content before reading */
@@ -1304,6 +1220,9 @@ vg_lite_error_t vg_lite_buffer_download_image(vg_lite_buffer_t *buffer, void *ds
 static void resolve_dirty_before_cpu_read(vg_lite_buffer_t *buffer)
 {
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
+    /* Deferred ops may still render into this buffer — emit them first,
+     * otherwise the reader is one batch stale. */
+    vg_lite_batch_drain_if_referenced(buffer);
     if (!internal->msaa_dirty) return;
     vg_lite_vulkan_flush_render_pass();
     vg_lite_vulkan_begin_command();
@@ -1316,6 +1235,10 @@ const void *vg_lite_buffer_read_ptr(vg_lite_buffer_t *buffer)
     if (!buffer) return NULL;
     if (!buffer->handle) return buffer->memory;  /* unallocated: use raw memory if set */
     buffer_internal_t *internal = (buffer_internal_t *)buffer->handle;
+
+    /* Emit any queued ops on this buffer first — the CPU read below must
+     * see them. */
+    vg_lite_batch_drain_if_referenced(buffer);
 
     /* If there's a pending clear on this buffer, flush it before reading */
     if (internal->has_pending_clear) {
@@ -1336,16 +1259,6 @@ const void *vg_lite_buffer_read_ptr(vg_lite_buffer_t *buffer)
                             internal->a4_shadow + (size_t)y * buffer->stride);
             internal->a4_gpu_dirty = 0;
         }
-        if (buffer->format == OPENVG_sRGBA_8888 && internal->srgb_gpu_dirty) {
-            /* GPU rendered into the rotated mapped image since last rotate —
-             * refresh the [A,B,G,R] shadow once */
-            vg_lite_finish();
-            for (uint32_t y = 0; y < buffer->height; y++)
-                srgb_rotate_row_inv(internal->srgb_mapped + (size_t)y * internal->gpu_pitch,
-                                    buffer->width,
-                                    internal->srgb_shadow + (size_t)y * buffer->stride);
-            internal->srgb_gpu_dirty = 0;
-        }
         if (buffer->format == VG_LITE_ARGB8888 && internal->argb_gpu_dirty) {
             /* GPU rendered into the native mapped image since last rotate —
              * refresh the [A,R,G,B] shadow once */
@@ -1364,16 +1277,6 @@ const void *vg_lite_buffer_read_ptr(vg_lite_buffer_t *buffer)
             internal->cpu_cache = malloc(buffer->stride * buffer->height);
             if (!internal->cpu_cache) return NULL;
             if (a4_download_packed(buffer, internal->cpu_cache) != VG_LITE_SUCCESS) {
-                free(internal->cpu_cache);
-                internal->cpu_cache = NULL;
-                return NULL;
-            }
-            return internal->cpu_cache;
-        }
-        if (buffer->format == OPENVG_sRGBA_8888) {
-            internal->cpu_cache = malloc(buffer->stride * buffer->height);
-            if (!internal->cpu_cache) return NULL;
-            if (srgb_download_vglite(buffer, internal->cpu_cache) != VG_LITE_SUCCESS) {
                 free(internal->cpu_cache);
                 internal->cpu_cache = NULL;
                 return NULL;
@@ -1428,7 +1331,7 @@ static const char *dump_fmt_name(vg_lite_buffer_format_t fmt)
     case VG_LITE_ABGR8888:    return "abgr8888";
     case VG_LITE_XBGR8888:    return "xbgr8888";
     case VG_LITE_ARGB8888:    return "argb8888";
-    case OPENVG_sRGBA_8888:   return "srgba8888";
+    case VG_LITE_R8G8B8_SRGB: return "r8g8b8_srgb";
     case VG_LITE_INDEX_8:     return "index8";
     case VG_LITE_INDEX_4:     return "index4";
     case VG_LITE_INDEX_2:     return "index2";
@@ -1477,7 +1380,7 @@ vg_lite_error_t vg_lite_dump_raw(const char *tag, vg_lite_buffer_t *buffer)
         vkUnmapMemory(g_vk_ctx.device, internal->memory);
         size = (uint32_t)req.size;
     } else {
-        /* LINEAR: API-contract bytes (A4/sRGBA: VGLite-layout shadow). */
+        /* LINEAR: API-contract bytes (A4/ARGB8888: VGLite-layout shadow). */
         if (!buffer->memory) return VG_LITE_NOT_SUPPORT;
         size = buffer->stride * buffer->height;
         data = malloc(size ? size : 1);
@@ -1596,11 +1499,12 @@ vg_lite_error_t vg_lite_clear(vg_lite_buffer_t *target, vg_lite_rectangle_t *rec
 {
     if (!target) return VG_LITE_INVALID_ARGUMENT;
     if (!g_initialized) return VG_LITE_NO_CONTEXT;
+    /* R8G8B8_SRGB is source-only: it cannot be a color attachment. */
+    if (target->format == VG_LITE_R8G8B8_SRGB) return VG_LITE_NOT_SUPPORT;
 
     buffer_internal_t *internal = (buffer_internal_t *)target->handle;
     if (internal->cpu_cache) { free(internal->cpu_cache); internal->cpu_cache = NULL; }
     if (target->format == VG_LITE_A4) internal->a4_gpu_dirty = 1;
-    if (target->format == OPENVG_sRGBA_8888) internal->srgb_gpu_dirty = 1;
     if (target->format == VG_LITE_ARGB8888) internal->argb_gpu_dirty = 1;
 
     int is_fullscreen = (!rect ||
@@ -1823,17 +1727,14 @@ vg_lite_error_t vg_lite_blit(vg_lite_buffer_t *target,
 {
     if (!target || !source) return VG_LITE_INVALID_ARGUMENT;
     if (!g_initialized) return VG_LITE_NO_CONTEXT;
+    /* R8G8B8_SRGB is source-only: it cannot be a color attachment. */
+    if (target->format == VG_LITE_R8G8B8_SRGB) return VG_LITE_NOT_SUPPORT;
 
     /* A4 sources keep packed 4bpp on the CPU side — expand to the GPU R8
-     * image before sampling. sRGBA sources keep [A,B,G,R] words on the CPU
-     * side — rotate to the GPU [R,G,B,A] _SRGB image before sampling. */
+     * image before sampling. */
     if (source->format == VG_LITE_A4) {
         vg_lite_error_t a4_err = vg_lite_a4_sync_to_gpu(source);
         if (a4_err != VG_LITE_SUCCESS) return a4_err;
-    }
-    if (source->format == OPENVG_sRGBA_8888) {
-        vg_lite_error_t s_err = vg_lite_srgb_sync_to_gpu(source);
-        if (s_err != VG_LITE_SUCCESS) return s_err;
     }
     if (source->format == VG_LITE_ARGB8888) {
         vg_lite_error_t r_err = vg_lite_argb_sync_to_gpu(source);
@@ -1845,219 +1746,35 @@ vg_lite_error_t vg_lite_blit(vg_lite_buffer_t *target,
     /* Invalidate cached CPU data — GPU will render to this target */
     if (target_int->cpu_cache) { free(target_int->cpu_cache); target_int->cpu_cache = NULL; }
     if (target->format == VG_LITE_A4) target_int->a4_gpu_dirty = 1;
-    if (target->format == OPENVG_sRGBA_8888) target_int->srgb_gpu_dirty = 1;
     if (target->format == VG_LITE_ARGB8888) target_int->argb_gpu_dirty = 1;
     VkFormat vkfmt = vg_lite_format_to_vk(target->format);
 
     int blend_group = vg_lite_blend_to_group(blend);
-    /* Shader blend (mode 0) disabled — all formats use native blend path.
-    if (blend_group != BG_SHADER && target->format != VG_LITE_BGRA8888 && target->format != VG_LITE_BGR565
-        && target->format != VG_LITE_RGBA8888 && target->format != VG_LITE_RGB565
-        && target->format != VG_LITE_A8 && target->format != VG_LITE_A4 && target->format != VG_LITE_L8)
-        blend_group = BG_SHADER;
-    */
-    int native_blend = 1; /* always native blend (was: blend_group != BG_SHADER) */
-
-    VkPipeline pipeline;
-    /* Shader blend pipeline (mode 0) disabled
-    if (native_blend)
-    */
-    {
-        if (g_blit_msaa)
-            pipeline = vg_lite_vulkan_get_pipeline_native_msaa(vkfmt, blend_group);
-        else
-            pipeline = vg_lite_vulkan_get_pipeline_no_msaa(vkfmt, blend_group);
-    }
-    /* Shader blend pipeline (mode 0) disabled
-    else
-        pipeline = vg_lite_vulkan_get_pipeline(vkfmt, blend_group);
-    */
-    if (!pipeline) return VG_LITE_OUT_OF_MEMORY;
-    VkPipeline obb_pipeline = VK_NULL_HANDLE;
-    /* native_blend is always true — use_obb_blit check simplified */
-    if (g_vk_ctx.use_obb_blit) {
-        if (g_blit_msaa)
-            obb_pipeline = vg_lite_vulkan_get_pipeline_obb_native_msaa(vkfmt, blend_group);
-        else
-            obb_pipeline = vg_lite_vulkan_get_pipeline_obb_no_msaa(vkfmt, blend_group);
-        if (!obb_pipeline) return VG_LITE_OUT_OF_MEMORY;
-    }
-    vg_lite_vulkan_begin_command();
-    /* Shader blend: no need to flush/end RP (native blend only)
-    if (!native_blend) {
-        vg_lite_vulkan_flush_render_pass();
-        vg_lite_vulkan_end_render_pass();
-    }
-    */
-
-    /* Shader blend temp image (mode 0) disabled
-    VkImage tmp_image = VK_NULL_HANDLE;
-    VkDeviceMemory tmp_memory = VK_NULL_HANDLE;
-    VkImageView tmp_view = VK_NULL_HANDLE;
-
-    if (!native_blend) {
-        vg_lite_error_t err = create_temp_copy_image(vkfmt, target, target_int, &tmp_image, &tmp_memory, &tmp_view);
-        if (err != VG_LITE_SUCCESS) return err;
-    }
-    */
 
     VkSampler sampler = get_or_create_sampler(filter);
 
-    /* Only flush + resolve when the source or target has pending MSAA
-     * writes that haven't been copied to the LINEAR image yet.
-     * For consecutive native-blend blits to the same target with simple
-     * CPU-filled sources (msaa_dirty=0), this is a no-op �?RP stays open
-     * and set_render_target's reuse path fires (L500). */
-    int need_flush = (src_int->msaa_dirty || target_int->msaa_dirty);
-    if (need_flush) {
-        vg_lite_vulkan_flush_render_pass();
-        if (src_int->msaa_dirty)
-            vg_lite_vulkan_resolve_msaa_to_target(src_int);
-        if (target_int->msaa_dirty)
-            vg_lite_vulkan_resolve_msaa_to_target(target_int);
-    }
 
-    /* Source image barrier: ensures CPU writes to the source are visible
-     * to the fragment shader. Runs outside any render pass (after flush
-     * if dirty, or when no RP is active). On RP reuse (consecutive blits,
-     * current_fb != NULL, no dirty source), the prior vkQueueSubmit's
-     * implicit host barrier already guarantees visibility �?skip it. */
-    if (need_flush || !g_vk_ctx.current_fb) {
-        VkImageMemoryBarrier src_bar = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        src_bar.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-        src_bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        src_bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        src_bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        src_bar.image = src_int->image;
-        src_bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        src_bar.subresourceRange.levelCount = 1;
-        src_bar.subresourceRange.layerCount = 1;
-        vkCmdPipelineBarrier(g_vk_ctx.cmd_buf,
-            VK_PIPELINE_STAGE_HOST_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-            0, NULL, 0, NULL, 1, &src_bar);
-    }
 
-    if (g_blit_msaa) {
-    /* Captured BEFORE the pending-clear flush below: it binds a no-MSAA RP
-     * on this target and overwrites current_fb_is_no_msaa. */
-    int prev_was_no_msaa = g_vk_ctx.current_fb_is_no_msaa;
-    buffer_internal_t *prev_internal = g_vk_ctx.current_fb_internal;
+    /* Pending-clear consumption + render-pass synthesis moved to
+     * vg_lite_batch (capture_common consumes at call time; emit_pending_
+     * clear_rect materializes it inside the synthesized RP). */
 
-    /* Consume pending clear (MSRTSS path: keep pending — fullscreen is
-     * consumed as the blit RP's loadOp=CLEAR, partial as
-     * vkCmdClearAttachments inside the RP; all attachments are 1x, so the
-     * llvmpipe 4x B5G6R5 clear bug cannot trigger). */
-    VkClearValue pending_cv;
-    int clear_loadop = 0;
-    buffer_internal_t *t_int = (buffer_internal_t *)target->handle;
-    {
-        if (t_int->has_pending_clear && t_int->pending_clear_is_fullscreen) {
-            /* Fullscreen clear → this blit RP's loadOp=CLEAR (1x
-             * attachments — the llvmpipe 4x clear bug cannot trigger).
-             * Content fully replaced: no seed, no no-MSAA clear RP. */
-            clear_loadop = 1;
-            vg_lite_color_to_vk_clear(target->format, t_int->pending_clear_color, &pending_cv);
-            t_int->has_pending_clear = 0;
-            g_pending_clear_buffer = NULL;
-            t_int->msaa_needs_seed = 0;
-            if (g_vk_ctx.current_fb != VK_NULL_HANDLE)
-                vg_lite_vulkan_flush_render_pass();
-        } else {
-        /* MSRTSS: seed is an RP-external vkCmdCopyImage — must run BEFORE
-         * set_render_target begins the MSRTSS RP. Seed only when needed
-         * (previous RP was no-MSAA, a seed is pending, or the previously-
-         * bound target differs); otherwise keep the RP open so consecutive
-         * blits reuse one RP instance — every MSRTSS RP instance costs a
-         * full 4x load-replicate + resolve-store of the target. */
-        if (prev_was_no_msaa || t_int->msaa_needs_seed ||
-            prev_internal != t_int) {
-            if (g_vk_ctx.current_fb != VK_NULL_HANDLE)
-                vg_lite_vulkan_flush_render_pass();
-            /* The flush left the previous target msaa_dirty: its latest
-             * content lives in the 1x resolve scratch, not the LINEAR
-             * image. Resolve now — this blit may sample it (A->B copy)
-             * and a CPU readback must not see stale content. */
-            if (prev_internal && prev_internal->msaa_dirty)
-                vg_lite_vulkan_resolve_msaa_to_target(prev_internal);
-            vg_lite_vulkan_seed_msaa(target, sampler);
-            t_int->msaa_needs_seed = 0;
-        }
-        /* A clean target switch without seed is handled inside
-         * set_render_target_ex (ends the old RP + resolves it there). */
-        }
-    }
-    if (clear_loadop)
-        vg_lite_vulkan_set_render_target_ex(target, &pending_cv);
-    else
-        vg_lite_vulkan_set_render_target(target);
-    if (t_int->has_pending_clear) {
-        /* Deferred partial clear: apply inside the open MSRTSS RP before
-         * the blit draw (1x color attachment — the llvmpipe 4x B5G6R5
-         * clear bug cannot trigger). */
-        VkClearAttachment pclr = {0};
-        pclr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        pclr.colorAttachment = 0;
-        vg_lite_color_to_vk_clear(target->format, t_int->pending_clear_color, &pclr.clearValue);
-        VkClearRect prect = {0};
-        prect.rect.offset.x = t_int->pending_clear_x;
-        prect.rect.offset.y = t_int->pending_clear_y;
-        prect.rect.extent.width = t_int->pending_clear_w;
-        prect.rect.extent.height = t_int->pending_clear_h;
-        prect.baseArrayLayer = 0;
-        prect.layerCount = 1;
-        vkCmdClearAttachments(g_vk_ctx.cmd_buf, 1, &pclr, 1, &prect);
-        t_int->has_pending_clear = 0;
-        g_pending_clear_buffer = NULL;
-    }
-    } else {
-        /* no-MSAA path: merge any pending clear into the blit's RP — single
-         * RP open/close instead of two (one for clear, one for blit). Uses
-         * the stored pending rect (fullscreen flag ⇒ full extent; MSRTSS
-         * may have deferred a partial clear even in this mode). */
-        buffer_internal_t *tgt_int = (buffer_internal_t *)target->handle;
-        if (tgt_int->has_pending_clear) {
-            VkClearValue cv;
-            vg_lite_color_to_vk_clear(target->format, tgt_int->pending_clear_color, &cv);
-            VkClearRect cr = {0};
-            if (tgt_int->pending_clear_is_fullscreen) {
-                cr.rect.extent.width = target->width;
-                cr.rect.extent.height = target->height;
-            } else {
-                cr.rect.offset.x = tgt_int->pending_clear_x;
-                cr.rect.offset.y = tgt_int->pending_clear_y;
-                cr.rect.extent.width = tgt_int->pending_clear_w;
-                cr.rect.extent.height = tgt_int->pending_clear_h;
-            }
-            cr.baseArrayLayer = 0;
-            cr.layerCount = 1;
-            tgt_int->has_pending_clear = 0;
-            g_pending_clear_buffer = NULL;
-            vg_lite_vulkan_set_render_target_no_msaa(target);
-            {
-                VkClearAttachment ca = {0};
-                ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                ca.colorAttachment = 0;
-                ca.clearValue = cv;
-                vkCmdClearAttachments(g_vk_ctx.cmd_buf, 1, &ca, 1, &cr);
-            }
-            goto blit_draw_setup;
-        }
-        vg_lite_vulkan_set_render_target_no_msaa(target);
-    }
-
-blit_draw_setup:
 
     float shader_mat[3][3];
     compute_blit_shader_matrix(matrix, source->width, source->height, target->width, target->height, shader_mat);
 
-    VkDescriptorSetAllocateInfo ds_alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ds_alloc.descriptorPool = g_vk_ctx.descriptor_pool;
-    ds_alloc.descriptorSetCount = 1;
-    ds_alloc.pSetLayouts = &g_vk_ctx.native_descriptor_layout; /* always native */
-    VkDescriptorSet desc_set;
-    if (vkAllocateDescriptorSets(g_vk_ctx.device, &ds_alloc, &desc_set) != VK_SUCCESS)
-        return VG_LITE_OUT_OF_MEMORY;
+    /* ---- Enqueue: capture all CPU-side state; Vulkan emission (render
+     * pass synthesis, 1x vs native-MSAA pipeline selection, descriptor
+     * sets, source barriers, pending-clear merge) is deferred to
+     * vg_lite_batch_flush. ---- */
+    vg_lite_batch_op_t op;
+    vg_lite_batch_capture_common(&op, target, src_int);
+
+    op.type = VG_LITE_OP_BLIT;
+    op.fmt = vkfmt;
+    op.blend_group = blend_group;
+    op.obb = g_vk_ctx.use_obb_blit;
+    op.blit_sampler = sampler;
 
     /* Source view: per-format swizzle (A8 -> (0,0,0,a); 565/RGBX -> alpha=ONE;
      * 4444/ARGB8888 -> channel order). A8/L8 targets rely on the shader
@@ -2066,9 +1783,7 @@ blit_draw_setup:
      * (a_to_r_view is unsuitable here: it reads the A component, which is 0
      * for RGB565/RGBX sources.) */
     VkImageView src_view = (src_int->swizzle_view ? src_int->swizzle_view : src_int->view);
-    VkDescriptorImageInfo si = {sampler, src_view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo di;
-    di = si; /* native blend: dst = src (same sampler+view). Shader blend used tmp_view. */
+    op.blit_view = src_view;
     
     /* Push constant struct (80B, scalar layout): matrix@0(36B, stride 12) +
      * color@36 + image_mode@40 + flags@44 + corners@48(32B).
@@ -2087,8 +1802,11 @@ blit_draw_setup:
     if (source->format == VG_LITE_A8 || source->format == VG_LITE_A4) pc.flags |= 8;
     if (source->format == VG_LITE_INDEX_8) pc.flags |= 16;
     
-    /* Default fullscreen triangle corners; OBB path overrides below */
-    float default_corners[8] = {-1.0f, -1.0f, 3.0f, -1.0f, 3.0f, 3.0f, -1.0f, 3.0f};
+    /* Fullscreen blit = axis-aligned OBB quad covering the whole target
+     * (NDC (-1,-1),(1,-1),(1,1),(-1,1)); OBB path overrides below with the
+     * tight transformed source corners. Both are 4-vertex TRIANGLE_STRIP
+     * quads rasterized by the single blit.vert. */
+    float default_corners[8] = {-1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f};
     memcpy(pc.corners, default_corners, sizeof(default_corners));
     if (g_vk_ctx.use_obb_blit) {
         compute_blit_obb(matrix, source->width, source->height,
@@ -2114,85 +1832,35 @@ blit_draw_setup:
             }
             geom_dump_blit(corners_px, 1, target->width, target->height, NULL);
         } else {
-            /* The fullscreen triangle actually rasterized by blit.vert is
-             * NDC (-1,-1), (3,-1), (-1,3) (TRIANGLE_LIST, 3 verts).
-             * default_corners is the 4-corner OBB array and is NOT the
-             * triangle - map the real 3 positions back to pixel space. */
-            static const float fs_tri_ndc[6] = {
-                -1.0f, -1.0f,  3.0f, -1.0f,  -1.0f, 3.0f
+            /* The fullscreen quad actually rasterized by blit.vert: NDC
+             * (-1,-1), (1,-1), (1,1), (-1,1) — the 4 corners mapped back
+             * to pixel space cover [0,w]x[0,h] exactly. */
+            static const float fs_quad_ndc[8] = {
+                -1.0f, -1.0f,  1.0f, -1.0f,  1.0f, 1.0f,  -1.0f, 1.0f
             };
-            for (int i = 0; i < 3; i++) {
-                corners_px[i * 2 + 0] = (fs_tri_ndc[i * 2 + 0] + 1.0f) * 0.5f * (float)target->width;
-                corners_px[i * 2 + 1] = (fs_tri_ndc[i * 2 + 1] + 1.0f) * 0.5f * (float)target->height;
+            for (int i = 0; i < 4; i++) {
+                corners_px[i * 2 + 0] = (fs_quad_ndc[i * 2 + 0] + 1.0f) * 0.5f * (float)target->width;
+                corners_px[i * 2 + 1] = (fs_quad_ndc[i * 2 + 1] + 1.0f) * 0.5f * (float)target->height;
             }
             geom_dump_blit(corners_px, 0, target->width, target->height, NULL);
         }
     }
 
-    /* Single push: 80B covering vertex (matrix+corners) + fragment (color/im_mode/flags) */
-    vkCmdPushConstants(g_vk_ctx.cmd_buf, g_vk_ctx.native_pipeline_layout,
-        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+    memcpy(op.blit_pc, &pc, sizeof(pc));
 
-    /* Shader blend SSBO path (mode 0) disabled
-    VkDescriptorBufferInfo ssbo_info = {g_vk_ctx.blit_ssbo_buffer, 0, sizeof(pc)};
-    VkDescriptorBufferInfo clut_info = {g_vk_ctx.clut_buffer, 0, 256 * 4};
-    */
-
-    {
-        VkWriteDescriptorSet ws[1] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, desc_set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &si, NULL, NULL},
-        };
-        vkUpdateDescriptorSets(g_vk_ctx.device, 1, ws, 0, NULL);
-    }
-
-    vkCmdBindPipeline(g_vk_ctx.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        g_vk_ctx.use_obb_blit ? obb_pipeline : pipeline);
-    vkCmdBindDescriptorSets(g_vk_ctx.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        g_vk_ctx.native_pipeline_layout,
-        0, 1, &desc_set, 0, NULL);
-
-    VkViewport vp = {0, 0, (float)target->width, (float)target->height, 0, 1};
-    vkCmdSetViewport(g_vk_ctx.cmd_buf, 0, 1, &vp);
-    vg_lite_vulkan_apply_scissor(target->width, target->height);
-#if VGLITE_BLIT_PERF
-    uint32_t perf_slot0 = g_vk_ctx.timestamp_slot_counter;
-    if (perf_slot0 + 1 < VGLITE_TIMESTAMP_QUERY_COUNT)
-        vkCmdWriteTimestamp(g_vk_ctx.cmd_buf, BOTTOM_OF_PIPE_BIT,
-            g_vk_ctx.timestamp_query_pool, perf_slot0);
-#endif
-    vkCmdDraw(g_vk_ctx.cmd_buf, g_vk_ctx.use_obb_blit ? 4 : 3, 1, 0, 0);
-#if VGLITE_BLIT_PERF
-    if (perf_slot0 + 1 < VGLITE_TIMESTAMP_QUERY_COUNT) {
-        vkCmdWriteTimestamp(g_vk_ctx.cmd_buf, BOTTOM_OF_PIPE_BIT,
-            g_vk_ctx.timestamp_query_pool, perf_slot0 + 1);
-        g_vk_ctx.timestamp_slot_counter += 2;
-        g_vk_ctx.blit_perf_count++;
-    }
-#endif
-
-    /* Native blend: defer — RP stays open, desc set freed after submit */
-    {
-        if (g_vk_ctx.pending_desc_count < MAX_PENDING_DESC) {
-            g_vk_ctx.pending_desc_sets[g_vk_ctx.pending_desc_count++] = desc_set;
-        } else {
-            /* Overflow safety: flush everything, then track current desc set */
-            vg_lite_vulkan_flush_render_pass();
-            vg_lite_vulkan_submit_command(1);
-            for (int i = 0; i < g_vk_ctx.pending_desc_count; i++)
-                VK_CHECK(vkFreeDescriptorSets(g_vk_ctx.device, g_vk_ctx.descriptor_pool, 1, &g_vk_ctx.pending_desc_sets[i]));
-            g_vk_ctx.pending_desc_count = 0;
-            g_vk_ctx.pending_desc_sets[g_vk_ctx.pending_desc_count++] = desc_set;
-        }
-    }
+    vg_lite_batch_enqueue(&op);
     return VG_LITE_SUCCESS;
 }
 
 vg_lite_error_t vg_lite_finish(void)
 {
+    /* Emit all queued (deferred) blit/draw ops first — in API order,
+     * before materializing leftover pending clears and submitting. */
+    vg_lite_batch_flush();
     /* Flush any deferred fullscreen clear that wasn't consumed by blit/draw */
     flush_pending_clear_global();
 #if VGLITE_BLIT_PERF
-    /* Always record CPU start before submit �?cheap, used if GPU timestamps fail */
+    /* Always record CPU start before submit - cheap, used if GPU timestamps fail */
     if (g_vk_ctx.blit_perf_count > 0)
         blit_perf_cpu_record_start();
 #endif
@@ -2252,6 +1920,7 @@ vg_lite_error_t vg_lite_finish(void)
 
 vg_lite_error_t vg_lite_flush(void)
 {
+    vg_lite_batch_flush();
     vg_lite_vulkan_end_render_pass();
     if (g_vk_ctx.current_fb_internal && g_vk_ctx.current_fb_internal->msaa_dirty)
         vg_lite_vulkan_resolve_msaa_to_target(g_vk_ctx.current_fb_internal);
@@ -2337,6 +2006,8 @@ vg_lite_error_t vg_lite_draw(vg_lite_buffer_t *t, vg_lite_path_t *p, vg_lite_fil
 
     if (!t || !p)
         return VG_LITE_INVALID_ARGUMENT;
+    /* R8G8B8_SRGB is source-only: it cannot be a color attachment. */
+    if (t->format == VG_LITE_R8G8B8_SRGB) return VG_LITE_NOT_SUPPORT;
 
     /* Dispatch by path_type.
      * Bitmask semantics (vg_lite_path_type_t): bit0=stroke, bit1=fill.
@@ -2490,15 +2161,6 @@ vg_lite_error_t vg_lite_set_target_tiling(vg_lite_uint32_t optimal) {
 vg_lite_uint32_t vg_lite_get_target_tiling(void) {
     return g_target_optimal ? (vg_lite_uint32_t)VG_LITE_TILED
                             : (vg_lite_uint32_t)VG_LITE_LINEAR;
-}
-
-vg_lite_error_t vg_lite_set_blit_msaa(vg_lite_uint32_t enable) {
-    vg_lite_vulkan_set_blit_msaa((int)(enable != 0));
-    return VG_LITE_SUCCESS;
-}
-
-vg_lite_uint32_t vg_lite_get_blit_msaa(void) {
-    return (vg_lite_uint32_t)g_blit_msaa;
 }
 
 #if VGLITE_BLIT_PERF
